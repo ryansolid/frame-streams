@@ -1,4 +1,4 @@
-# Frame Spike
+# Frame Streams
 
 Standalone prototype workspace for exploring frame streams before deciding
 whether any runtime belongs in `dom-expressions`.

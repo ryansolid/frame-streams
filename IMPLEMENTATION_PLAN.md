@@ -191,7 +191,7 @@ Use a separate prototype package/repo. This is strict: do not put the first
 implementation in `dom-expressions`, even under an experiment folder.
 
 ```txt
-frame-spike/
+frame-streams/
   RFC-frame-streams.md
   package.json
   src/frame.ts
