@@ -1,0 +1,405 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { createFrame, type Frame } from "./frame.js";
+
+let boundary: HTMLElement;
+
+beforeEach(() => {
+  document.body.innerHTML = "";
+  boundary = document.createElement("div");
+  document.body.appendChild(boundary);
+});
+
+const html = (value: string) => ({ kind: "html" as const, value });
+
+describe("root apply", () => {
+  it("materializes root HTML into the boundary", () => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html("<section>Hello</section>") } });
+
+    expect(boundary.innerHTML).toBe("<section>Hello</section>");
+    expect(frame.version).toBe(1);
+  });
+
+  it("merges partial writes for the same version", () => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html("<section><!--frame-fragment:p1--></section>") } });
+    frame.apply({ version: 1, r: { "data:user": { kind: "data", payload: "/*x*/" } } });
+
+    // Both writes land in one resident store.
+    expect(frame.store[""]).toBeDefined();
+    expect(frame.store["data:user"]).toEqual({ kind: "data", payload: "/*x*/" });
+  });
+});
+
+describe("versioning", () => {
+  it("discards stale-version writes (late fragment after a newer start)", () => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html("<p>old</p>") } });
+    frame.apply({ version: 2, r: { "": html("<p>current</p>") } });
+
+    // Late write for the dead version 1 has no live store to land in.
+    frame.apply({
+      version: 1,
+      r: { "seg:late": html("<span>Old</span>"), "seg:late:reveal": true }
+    });
+
+    expect(frame.version).toBe(2);
+    expect(frame.store["seg:late"]).toBeUndefined();
+    expect(boundary.textContent).toBe("current");
+  });
+
+  it("drops a pending old segment when a new version replaces the frame", () => {
+    const frame = createFrame(boundary);
+    // v1: placeholder + content present, but reveal never arrives (pending).
+    frame.apply({
+      version: 1,
+      r: {
+        "": html("<section><!--frame-fragment:p1--></section>"),
+        "seg:p1": html("<p>Loaded</p>")
+      }
+    });
+    expect(frame.isRevealed("p1")).toBe(false);
+
+    // v2: fresh frame without that placeholder.
+    frame.apply({ version: 2, r: { "": html("<section>v2</section>") } });
+    // A late v1 reveal must be ignored.
+    frame.apply({ version: 1, r: { "seg:p1:reveal": true } });
+
+    expect(frame.isRevealed("p1")).toBe(false);
+    expect(boundary.innerHTML).toBe("<section>v2</section>");
+  });
+});
+
+describe("segment reveal readiness", () => {
+  it("reveals when content arrives, then reveal (content -> reveal)", () => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html("<section><!--frame-fragment:p1--></section>") } });
+    frame.apply({ version: 1, r: { "seg:p1": html("<p>Loaded</p>") } });
+
+    // Content present, but no reveal gate yet: buffered.
+    expect(frame.isRevealed("p1")).toBe(false);
+    expect(boundary.innerHTML).toContain("<!--frame-fragment:p1-->");
+
+    frame.apply({ version: 1, r: { "seg:p1:reveal": true } });
+    expect(frame.isRevealed("p1")).toBe(true);
+    expect(boundary.innerHTML).toBe("<section><p>Loaded</p></section>");
+  });
+
+  it("reveals when reveal arrives before content (reveal -> content)", () => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html("<section><!--frame-fragment:p1--></section>") } });
+    frame.apply({ version: 1, r: { "seg:p1:reveal": true } });
+
+    // Reveal present, but content missing: buffered.
+    expect(frame.isRevealed("p1")).toBe(false);
+
+    frame.apply({ version: 1, r: { "seg:p1": html("<p>Loaded</p>") } });
+    expect(frame.isRevealed("p1")).toBe(true);
+    expect(boundary.innerHTML).toBe("<section><p>Loaded</p></section>");
+  });
+
+  it("buffers a segment that arrives before its root placeholder", () => {
+    const frame = createFrame(boundary);
+    // Segment content + reveal arrive first; no placeholder exists yet.
+    frame.apply({
+      version: 1,
+      r: { "seg:p1": html("<p>Loaded</p>"), "seg:p1:reveal": true }
+    });
+    expect(frame.isRevealed("p1")).toBe(false);
+
+    // Root with the placeholder lands last -> reveal fires on that flush.
+    frame.apply({ version: 1, r: { "": html("<section><!--frame-fragment:p1--></section>") } });
+    expect(frame.isRevealed("p1")).toBe(true);
+    expect(boundary.innerHTML).toBe("<section><p>Loaded</p></section>");
+  });
+
+  it("reveals multiple segments independently", () => {
+    const frame = createFrame(boundary);
+    frame.apply({
+      version: 1,
+      r: {
+        "": html(
+          "<section><!--frame-fragment:p1--><!--frame-fragment:p2--></section>"
+        )
+      }
+    });
+
+    frame.apply({ version: 1, r: { "seg:p1": html("<p>one</p>"), "seg:p1:reveal": true } });
+    expect(frame.isRevealed("p1")).toBe(true);
+    expect(frame.isRevealed("p2")).toBe(false);
+    expect(boundary.innerHTML).toBe(
+      "<section><p>one</p><!--frame-fragment:p2--></section>"
+    );
+
+    frame.apply({ version: 1, r: { "seg:p2": html("<p>two</p>"), "seg:p2:reveal": true } });
+    expect(frame.isRevealed("p2")).toBe(true);
+    expect(boundary.innerHTML).toBe("<section><p>one</p><p>two</p></section>");
+  });
+
+  it("does not double-apply a reveal on re-flush", () => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html("<section><!--frame-fragment:p1--></section>") } });
+    frame.apply({ version: 1, r: { "seg:p1": html("<p>Loaded</p>"), "seg:p1:reveal": true } });
+    // A subsequent unrelated write triggers another flush.
+    frame.apply({ version: 1, r: { "data:x": { kind: "data", payload: "1" } } });
+
+    expect(boundary.innerHTML).toBe("<section><p>Loaded</p></section>");
+  });
+});
+
+describe("morph", () => {
+  // Morph is exercised by applying a second, differing root value.
+  const withContent = (initial: string): Frame => {
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html(initial) } });
+    return frame;
+  };
+
+  it("updates text and attributes in place, preserving node identity", () => {
+    const frame = withContent('<div class="a">Hello</div>');
+    const div = boundary.firstElementChild!;
+    const text = div.firstChild!;
+
+    frame.apply({ version: 2, r: { "": html('<div class="b">Goodbye</div>') } });
+
+    expect(boundary.firstElementChild).toBe(div); // element reused
+    expect(div.firstChild).toBe(text); // text node reused
+    expect(div.getAttribute("class")).toBe("b");
+    expect(div.textContent).toBe("Goodbye");
+  });
+
+  it("inserts and removes children without recreating siblings", () => {
+    const frame = withContent("<ul><li>a</li></ul>");
+    const ul = boundary.firstElementChild!;
+    const liA = ul.firstElementChild!;
+
+    frame.apply({ version: 2, r: { "": html("<ul><li>a</li><li>b</li></ul>") } });
+    expect(ul.firstElementChild).toBe(liA); // existing item preserved
+    expect(ul.children.length).toBe(2);
+    expect(ul.textContent).toBe("ab");
+
+    frame.apply({ version: 3, r: { "": html("<ul><li>a</li></ul>") } });
+    expect(ul.firstElementChild).toBe(liA);
+    expect(ul.children.length).toBe(1);
+  });
+
+  it("preserves a segment marker across a morph, then still reveals it", () => {
+    const frame = withContent("<section>x<!--frame-fragment:p1--></section>");
+    const section = boundary.firstElementChild!;
+
+    frame.apply({ version: 2, r: { "": html("<section>y<!--frame-fragment:p1--></section>") } });
+    expect(section.textContent).toBe("y");
+    expect(boundary.innerHTML).toContain("<!--frame-fragment:p1-->");
+
+    frame.apply({ version: 2, r: { "seg:p1": html("<p>Loaded</p>"), "seg:p1:reveal": true } });
+    expect(frame.isRevealed("p1")).toBe(true);
+    expect(boundary.innerHTML).toBe("<section>y<p>Loaded</p></section>");
+  });
+
+  it("preserves a protected projection range and its client-owned interior", () => {
+    const frame = withContent("<div><!--proj:0:start--><!--proj:0:end--></div>");
+    const div = boundary.firstElementChild!;
+
+    // Simulate client code mounting owned content inside the projection range.
+    const start = Array.from(div.childNodes).find(
+      n => n.nodeType === 8 && (n as Comment).data === "proj:0:start"
+    )!;
+    const clientSpan = document.createElement("span");
+    clientSpan.textContent = "client";
+    start.after(clientSpan);
+    expect(div.innerHTML).toBe(
+      "<!--proj:0:start--><span>client</span><!--proj:0:end-->"
+    );
+
+    // Server-owned surroundings change; the projection interior must survive.
+    frame.apply({
+      version: 2,
+      r: { "": html("<div>prefix<!--proj:0:start--><!--proj:0:end-->suffix</div>") }
+    });
+
+    expect(boundary.firstElementChild).toBe(div);
+    // The exact same client node instance is preserved (not recreated).
+    expect(div.contains(clientSpan)).toBe(true);
+    expect(clientSpan.parentNode).toBe(div);
+    expect(div.innerHTML).toBe(
+      "prefix<!--proj:0:start--><span>client</span><!--proj:0:end-->suffix"
+    );
+  });
+
+  it("does not diff inside a projection range even when server sends interior", () => {
+    const frame = withContent("<div><!--proj:0:start--><!--proj:0:end--></div>");
+    const div = boundary.firstElementChild!;
+    const start = Array.from(div.childNodes).find(
+      n => n.nodeType === 8 && (n as Comment).data === "proj:0:start"
+    )!;
+    const clientSpan = document.createElement("span");
+    clientSpan.textContent = "client-owned";
+    start.after(clientSpan);
+
+    // Server resends the projection with placeholder interior; client wins.
+    frame.apply({
+      version: 2,
+      r: {
+        "": html(
+          "<div><!--proj:0:start--><em>server</em><!--proj:0:end--></div>"
+        )
+      }
+    });
+
+    expect(div.contains(clientSpan)).toBe(true);
+    expect(div.querySelector("em")).toBeNull();
+    expect(div.textContent).toBe("client-owned");
+  });
+});
+
+describe("client-anchor invariant", () => {
+  // Focus/selection/media survive a server update only if the client-owned node
+  // is never detached. happy-dom's focus semantics are unreliable, so we assert
+  // the structural guarantee that produces focus preservation in a real browser:
+  // the client node keeps its identity and connectedness through server churn.
+  const findComment = (root: Node, data: string): Comment => {
+    const walker = document.createTreeWalker(root, 128 /* SHOW_COMMENT */);
+    let n: Node | null;
+    while ((n = walker.nextNode())) if ((n as Comment).data === data) return n as Comment;
+    throw new Error(`comment not found: ${data}`);
+  };
+
+  it("never detaches a client-owned node when server DOM churns around it", () => {
+    const frame = createFrame(boundary);
+    frame.apply({
+      version: 1,
+      r: { "": html("<div><p>a</p><!--proj:0:start--><!--proj:0:end--><p>b</p></div>") }
+    });
+    const div = boundary.firstElementChild!;
+    const clientNode = document.createElement("input");
+    clientNode.value = "typed";
+    findComment(div, "proj:0:start").after(clientNode);
+    expect(clientNode.isConnected).toBe(true);
+
+    // Server churn: change both <p> texts and insert a new server sibling before
+    // the projection range.
+    frame.apply({
+      version: 2,
+      r: {
+        "": html(
+          "<div><p>A</p><span>new</span><!--proj:0:start--><!--proj:0:end--><p>B</p></div>"
+        )
+      }
+    });
+
+    // The exact client node instance is preserved, still connected, value intact.
+    expect(clientNode.isConnected).toBe(true);
+    expect(div.contains(clientNode)).toBe(true);
+    expect(clientNode.value).toBe("typed");
+    // Still bracketed by its projection markers.
+    expect((clientNode.previousSibling as Comment).data).toBe("proj:0:start");
+    expect((clientNode.nextSibling as Comment).data).toBe("proj:0:end");
+    expect(div.innerHTML).toBe(
+      "<p>A</p><span>new</span><!--proj:0:start--><input><!--proj:0:end--><p>B</p>"
+    );
+  });
+
+  it("preserves each range's client interior by id across a reorder", () => {
+    const frame = createFrame(boundary);
+    frame.apply({
+      version: 1,
+      r: {
+        "": html(
+          "<div><!--proj:0:start--><!--proj:0:end--><!--proj:1:start--><!--proj:1:end--></div>"
+        )
+      }
+    });
+    const div = boundary.firstElementChild!;
+    const a = document.createElement("span");
+    a.textContent = "A";
+    const b = document.createElement("span");
+    b.textContent = "B";
+    findComment(div, "proj:0:start").after(a);
+    findComment(div, "proj:1:start").after(b);
+
+    // Server reorders the two ranges. State follows the id, not the position.
+    // (This path uses ordinary insertBefore, so a real browser would lose focus
+    // here without moveBefore; identity and structure are still correct.)
+    frame.apply({
+      version: 2,
+      r: {
+        "": html(
+          "<div><!--proj:1:start--><!--proj:1:end--><!--proj:0:start--><!--proj:0:end--></div>"
+        )
+      }
+    });
+
+    expect(div.contains(a)).toBe(true);
+    expect(div.contains(b)).toBe(true);
+    // A stays inside range 0, B inside range 1, and the ranges swapped order.
+    expect((a.previousSibling as Comment).data).toBe("proj:0:start");
+    expect((b.previousSibling as Comment).data).toBe("proj:1:start");
+    expect(div.innerHTML).toBe(
+      "<!--proj:1:start--><span>B</span><!--proj:1:end--><!--proj:0:start--><span>A</span><!--proj:0:end-->"
+    );
+  });
+});
+
+describe("coarse perf direction", () => {
+  const N = 500;
+  const listHTML = (changedIndex: number) => {
+    let items = "";
+    for (let i = 0; i < N; i++) {
+      items += `<li>item ${i === changedIndex ? "CHANGED" : i}</li>`;
+    }
+    return `<ul>${items}</ul>`;
+  };
+
+  it("morph reuses unchanged nodes where full replace recreates them", () => {
+    // Morph path.
+    const frame = createFrame(boundary);
+    frame.apply({ version: 1, r: { "": html(listHTML(-1)) } });
+    const ulMorph = boundary.firstElementChild!;
+    const before = Array.from(ulMorph.children);
+
+    const t0 = performance.now();
+    frame.apply({ version: 2, r: { "": html(listHTML(250)) } });
+    const morphMs = performance.now() - t0;
+
+    const after = Array.from(ulMorph.children);
+    let preserved = 0;
+    for (let i = 0; i < N; i++) if (before[i] === after[i]) preserved++;
+    // Every <li> instance is reused; only one text node's data changed.
+    expect(preserved).toBe(N);
+    expect(ulMorph.children[250].textContent).toBe("item CHANGED");
+
+    // Full-replace baseline recreates every node.
+    const other = document.createElement("div");
+    document.body.appendChild(other);
+    other.innerHTML = listHTML(-1);
+    const beforeReplace = Array.from(other.firstElementChild!.children);
+    const t1 = performance.now();
+    other.innerHTML = listHTML(250);
+    const replaceMs = performance.now() - t1;
+    const afterReplace = Array.from(other.firstElementChild!.children);
+    expect(beforeReplace[0]).not.toBe(afterReplace[0]);
+
+    // Directional signal only (not a strict benchmark assertion).
+    // eslint-disable-next-line no-console
+    console.log(`[perf] morph=${morphMs.toFixed(2)}ms replace=${replaceMs.toFixed(2)}ms`);
+  });
+
+  it("segment reveal touches only the placeholder, not siblings", () => {
+    const frame = createFrame(boundary);
+    frame.apply({
+      version: 1,
+      r: { "": html("<section><b>keep</b><!--frame-fragment:p1--><i>keep2</i></section>") }
+    });
+    const section = boundary.firstElementChild!;
+    const b = section.querySelector("b")!;
+    const iEl = section.querySelector("i")!;
+
+    frame.apply({ version: 1, r: { "seg:p1": html("<p>Loaded</p>"), "seg:p1:reveal": true } });
+
+    expect(section.querySelector("b")).toBe(b);
+    expect(section.querySelector("i")).toBe(iEl);
+    expect(boundary.innerHTML).toBe(
+      "<section><b>keep</b><p>Loaded</p><i>keep2</i></section>"
+    );
+  });
+});

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>frame-streams perf</title>
+    <style>
+      body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; color: #1a1a1a; }
+      h1 { font-size: 18px; }
+      table { border-collapse: collapse; margin-top: 12px; }
+      th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; vertical-align: top; }
+      th { background: #f4f4f4; }
+      small { color: #666; }
+      .win { color: #0a7d1e; font-weight: 600; }
+      .lose { color: #b00020; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <h1>frame-streams reconciler vs morphdom / idiomorph / micromorph</h1>
+    <p>Perf on raw server-DOM diffing, and correctness when a server update carries EMPTY projection markers while the client owns the DOM inside them.</p>
+    <div id="out">running…</div>
+    <script type="module" src="./harness.ts"></script>
+  </body>
+</html>

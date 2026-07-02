@@ -695,6 +695,83 @@ be simpler and more correct than generic morphing because projection markers are
 explicit, boundaries are scoped, and server-owned DOM is separate from
 client-owned projection ranges.
 
+### Correctness invariant: never detach a client-owned range
+
+The controlling invariant is **not** "patch server DOM in place" — it is *"a
+client-owned range is never removed from the tree."* In-place patching is only
+the means to that end. This matters because client state that is tied to DOM
+*connectedness* — focus, text selection, IME composition, media playback, CSS
+transitions, `:focus-within`, popover/dialog state — is destroyed by any
+detach/reinsert, whereas a node *property* like `input.value` survives it. A
+prototype measured this in Chromium:
+
+| DOM operation on a focused input | focus kept | `.value` kept |
+| --- | --- | --- |
+| `insertBefore` / `appendChild` (move) | ✗ | ✓ |
+| `remove()` + re-insert | ✗ | ✓ |
+| `innerHTML` rebuild + reslot | ✗ | ✓ |
+| `moveBefore` (atomic move) | ✓ | ✓ |
+| patch siblings in place, node untouched | ✓ | ✓ |
+
+Two consequences:
+
+- **Rebuild-and-reslot is disqualified.** Rebuilding the server shell and
+  re-inserting client ranges is cheaper than diffing (it skips the diff), but it
+  detaches every client range and so loses focus/selection/media. It is the same
+  category error as a full `innerHTML` replace, only subtler because `.value`
+  survives and hides the loss. The reconciler must patch server-owned DOM in
+  place *around* immovable client anchors.
+- **Pure insertion/removal of server siblings is safe.** Inserting or removing a
+  server-owned sibling next to a client range does not detach the range, so the
+  common "server text/markup churn around stable projections" case preserves
+  client state for free. Only a genuine *reorder* of a client range forces a
+  move.
+
+### `moveBefore` is a progressive enhancement, not a dependency
+
+The reorder case is the one place a client range must physically move, and only
+`moveBefore()` (atomic/state-preserving move) preserves focus across a move.
+`moveBefore` is **not Baseline**: Chrome/Edge 133+ and Firefox 144+ support it,
+but Safari has no implementation and no shipped timeline, and it has blocked
+Baseline since late 2025. So v1 correctness must hold on plain
+`insertBefore`/`removeChild`. This is a strong argument to keep **positional
+projection identity** as the v1 default (the Nth range stays the Nth node, so no
+client range is ever moved) and to treat any keyed-reorder helper as an opt-in
+that documents its degradation and uses `moveBefore` only as a feature-detected
+fast path, with a focus save/restore fallback (imperfect: recovers focus + caret,
+not IME/media/animation) elsewhere.
+
+### Why not a general-purpose morpher (morphdom / idiomorph / micromorph)
+
+A prototype compared this reconciler against the popular general-purpose
+morphers on identical inputs in Chromium (2000 server rows; the client-anchor
+case interleaves 20 client `<input>`s inside projection ranges and the server
+update carries *empty* projection markers):
+
+| library | size (min+gz) | server diff (1 of 2000) | client-anchor case | client kept | focus |
+| --- | --- | --- | --- | --- | --- |
+| **frame reconciler** | **1.25 KB** | **2.4 ms** | **2.7 ms** | **20/20** | **✓** |
+| morphdom | 2.16 KB | 2.1 ms | 3.6 ms | 0/20 | ✗ |
+| micromorph | 1.29 KB | 5.5 ms | 8.5 ms | 0/20 | ✗ |
+| idiomorph | 3.25 KB | ~200 ms* | ~85 ms* | 0/20 | ✗ |
+
+<small>* idiomorph's id-set matching degrades badly on dense, id-less sibling
+lists; id-annotated content fares far better. Not representative of all
+workloads.</small>
+
+The decisive column is correctness, not speed. Every general-purpose morpher
+faithfully diffs the live DOM toward the server target — and because the frame
+server update carries *empty* projection markers (the client owns that DOM; the
+server never re-sends it), each morpher **deletes the client-owned content and
+blows away focus**. Making them correct requires per-node
+`onBeforeNodeDiscarded` / `beforeNodeMorphed` callbacks that re-implement
+projection-range protection — i.e. rebuilding this reconciler on top of theirs,
+and still shipping their bytes. Meanwhile a purpose-built two-cursor reconciler
+that treats projection ranges as opaque protected units is the smallest of the
+set, is morphdom-class on raw server diffing, and is the fastest *and only
+correct* option on the projection-preserving case. Conclusion: do not adopt a
+generic morpher; keep the specialized reconciler.
+
 ## Example Chunk Shapes
 
 These are concrete target shapes for planning tests, not final API commitments.
@@ -894,7 +971,11 @@ space for each.
 ## Open Questions
 
 1. Is positional projection identity sufficient, or is a keyed projection helper
-   needed in v1 for common reordering cases?
+   needed in v1 for common reordering cases? Note the correctness stakes: with
+   positional identity no client range ever moves, so focus/selection/media are
+   preserved on all browsers; a keyed reorder physically moves a client range,
+   which loses that state everywhere `moveBefore` is unavailable (see the
+   reconciliation invariant and open question 7).
 2. Is the "uncertain before flush" projection escape hatch rare in real Solid
    Suspense usage, or common enough to undermine the no-double-serialize
    invariant?
@@ -908,6 +989,10 @@ space for each.
    `template`/`block` mode early to validate the dedupe story sooner?
 6. Where should the shared serialization substrate's public surface live on the
    `solid-js/web` facade, and what is the SolidStart migration path?
+7. For the keyed-reorder case where a client range must physically move, what is
+   the acceptable behavior on engines without `moveBefore` (currently Safari)? Is
+   a focus + selection save/restore fallback sufficient, or should keyed reorder
+   simply be unsupported until `moveBefore` reaches Baseline?
 
 ## Non-goals (restated)
 
