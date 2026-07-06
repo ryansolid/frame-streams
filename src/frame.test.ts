@@ -536,6 +536,87 @@ describe("chunk addressing", () => {
   });
 });
 
+describe("frame lifecycle", () => {
+  it("dispose unregisters the frame and ignores later chunks", () => {
+    const host = createFrameHost();
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const frame = createFrame(el, { id: "x", host });
+    host.apply({ id: "x", version: 1, r: { "": html("<p>a</p>") } });
+    expect(el.innerHTML).toBe("<p>a</p>");
+
+    frame.dispose();
+    expect(host.get("x")).toBeUndefined();
+
+    // A later chunk has no registered frame and is buffered, not applied.
+    host.apply({ id: "x", version: 2, r: { "": html("<p>b</p>") } });
+    expect(el.innerHTML).toBe("<p>a</p>");
+  });
+
+  it("drops stale buffered chunks, keeping only the newest version", () => {
+    const host = createFrameHost();
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+
+    host.apply({ id: "y", version: 1, r: { "": html("<p>v1</p>") } });
+    host.apply({ id: "y", version: 2, r: { "": html("<p>v2</p>") } });
+    // A late v1 chunk is stale relative to the buffered v2 and is discarded.
+    host.apply({ id: "y", version: 1, r: { "": html("<p>late-v1</p>") } });
+
+    createFrame(el, { id: "y", host });
+    expect(el.innerHTML).toBe("<p>v2</p>");
+  });
+
+  it("cascades disposal to a nested frame when its parent slot is removed", () => {
+    const host = createFrameHost();
+    const button = document.createElement("button");
+    button.textContent = "reply";
+    let innerDisposed = false;
+
+    createFrame(boundary, {
+      id: "outer",
+      host,
+      slots: {
+        children: ctx => {
+          const innerHost = document.createElement("div");
+          const inner = createFrame(innerHost, {
+            id: "inner",
+            host,
+            slots: { reply: () => button }
+          });
+          ctx.onCleanup(() => {
+            inner.dispose();
+            innerDisposed = true;
+          });
+          return innerHost;
+        }
+      }
+    });
+
+    host.apply({
+      id: "outer",
+      version: 1,
+      r: {
+        "": html("<article><!--proj:children:start--><!--proj:children:end--></article>")
+      }
+    });
+    host.apply({
+      id: "inner",
+      version: 1,
+      r: { "": html("<section>c<!--proj:reply:start--><!--proj:reply:end--></section>") }
+    });
+    expect(host.get("inner")).toBeDefined();
+    expect(button.isConnected).toBe(true);
+
+    // Outer template drops the slot entirely -> nested frame disposed + unregistered.
+    host.apply({ id: "outer", version: 2, r: { "": html("<article>no slot</article>") } });
+    expect(innerDisposed).toBe(true);
+    expect(host.get("inner")).toBeUndefined();
+    expect(button.isConnected).toBe(false);
+    expect(boundary.innerHTML).toBe("<article>no slot</article>");
+  });
+});
+
 describe("coarse perf direction", () => {
   const N = 500;
   const listHTML = (changedIndex: number) => {

@@ -56,6 +56,11 @@ export interface Frame {
   readonly store: Readonly<Record<string, unknown>>;
   /** Whether the named segment has been revealed into the boundary. */
   isRevealed(segment: string): boolean;
+  /**
+   * Dispose the frame: run slot cleanups (cascading to nested frames), stop
+   * accepting chunks, and unregister from its host. Idempotent.
+   */
+  dispose(): void;
 }
 
 /**
@@ -68,7 +73,16 @@ export interface Frame {
  * server data into slots (render-prop args) and dedupe are deliberately out of
  * scope until recursive composition is proven.
  */
-export type Slot = () => Node | Node[];
+export interface SlotContext {
+  /**
+   * Register cleanup to run when this slot's range is removed from the server
+   * template, or when the owning frame is disposed. Use it to dispose nested
+   * frames a slot created, so disposal cascades through the tree.
+   */
+  onCleanup(fn: () => void): void;
+}
+
+export type Slot = (ctx: SlotContext) => Node | Node[];
 
 export interface FrameOptions {
   /**
@@ -100,6 +114,8 @@ export interface FrameOptions {
  */
 export interface FrameHost {
   register(id: string, frame: Frame): void;
+  /** Remove a frame and drop any chunks still buffered for its id. */
+  unregister(id: string): void;
   apply(chunk: FrameChunk): void;
   get(id: string): Frame | undefined;
 }
@@ -116,17 +132,26 @@ export function createFrameHost(): FrameHost {
         for (const chunk of buffered) frame.apply(chunk);
       }
     },
+    unregister(id) {
+      frames.delete(id);
+      pending.delete(id);
+    },
     apply(chunk) {
       const id = chunk.id;
       if (id === undefined) throw new Error("FrameHost.apply requires chunk.id");
       const frame = frames.get(id);
       if (frame) {
         frame.apply(chunk);
-      } else {
-        let buffered = pending.get(id);
-        if (!buffered) pending.set(id, (buffered = []));
-        buffered.push(chunk);
+        return;
       }
+      // Buffer until the frame registers, keeping only the newest version's
+      // chunks so a stale chunk can never land after the frame appears.
+      const buffered = pending.get(id) ?? [];
+      const maxVersion = buffered.reduce((m, c) => Math.max(m, c.version), chunk.version);
+      if (chunk.version < maxVersion) return;
+      const kept = buffered.filter(c => c.version >= chunk.version);
+      kept.push(chunk);
+      pending.set(id, kept);
     },
     get(id) {
       return frames.get(id);
@@ -144,6 +169,8 @@ class FrameImpl implements Frame {
   #revealed = new Set<string>();
   #slots: Record<string, Slot> | undefined;
   #mountedSlots = new Set<string>();
+  #slotCleanups = new Map<string, Array<() => void>>();
+  #disposed = false;
 
   constructor(boundary: Element, options: FrameOptions = {}) {
     this.#boundary = boundary;
@@ -169,6 +196,7 @@ class FrameImpl implements Frame {
   }
 
   apply(chunk: FrameChunk): void {
+    if (this.#disposed) return;
     const v = chunk.version;
     if (this.#version === undefined) {
       this.#version = v;
@@ -227,17 +255,37 @@ class FrameImpl implements Frame {
       const start = found.get(key);
       if (start) {
         if (!this.#mountedSlots.has(key)) {
-          const content = slots[key]();
+          const cleanups: Array<() => void> = [];
+          const ctx: SlotContext = { onCleanup: fn => cleanups.push(fn) };
+          const content = slots[key](ctx);
           const nodes = Array.isArray(content) ? content : [content];
           start.after(...nodes);
           this.#mountedSlots.add(key);
+          if (cleanups.length) this.#slotCleanups.set(key, cleanups);
         }
       } else if (this.#mountedSlots.has(key)) {
-        // The slot's range disappeared from the server template; allow a fresh
-        // mount if it later reappears.
+        // The slot's range disappeared from the server template: unmount it and
+        // run its cleanups (which cascade to any nested frames it created).
         this.#mountedSlots.delete(key);
+        this.#runSlotCleanups(key);
       }
     }
+  }
+
+  #runSlotCleanups(key: string): void {
+    const cleanups = this.#slotCleanups.get(key);
+    if (!cleanups) return;
+    this.#slotCleanups.delete(key);
+    for (const fn of cleanups) fn();
+  }
+
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    for (const key of [...this.#slotCleanups.keys()]) this.#runSlotCleanups(key);
+    this.#mountedSlots.clear();
+    const { host, id } = this.#options;
+    if (host && id !== undefined) host.unregister(id);
   }
 
   #applyRoot(html: string): void {
