@@ -41,8 +41,8 @@ export type FrameRecord =
 
 /** One incremental write into the resident store for a given `(version)`. */
 export interface FrameChunk {
-  /** Optional boundary id. A single `Frame` owns one boundary, so it is only
-   *  used for diagnostics in the spike. */
+  /** Frame address. Required when routing through a {@link FrameHost}; a lone
+   *  `Frame` ignores it (it owns exactly one boundary). */
   id?: string;
   version: number;
   r: Record<string, unknown>;
@@ -58,12 +58,80 @@ export interface Frame {
   isRevealed(segment: string): boolean;
 }
 
+/**
+ * Client-owned content for a server-declared slot. Called once when the slot's
+ * range first appears in the boundary; the returned nodes are mounted into the
+ * range interior and then preserved across server template updates. Content may
+ * itself host a nested frame, which is how server/client composition recurses.
+ *
+ * Not reactive: a slot is a plain content producer, not a proxy/getter. Passing
+ * server data into slots (render-prop args) and dedupe are deliberately out of
+ * scope until recursive composition is proven.
+ */
+export type Slot = () => Node | Node[];
+
 export interface FrameOptions {
   /**
    * Called after each `apply` flush. Useful for tests/perf probes. `reason`
    * distinguishes an initial root materialization from a repeated morph.
    */
   onApply?: (info: { version: number; reason: "materialize" | "morph" | "reveal" }) => void;
+  /**
+   * Client content keyed by slot id. A server template declares a slot as an
+   * empty projection range `<!--proj:<key>:start--><!--proj:<key>:end-->`; the
+   * matching slot here fills it. Slots owned by nested frames are never touched.
+   */
+  slots?: Record<string, Slot>;
+  /**
+   * Register this frame with a {@link FrameHost} under `id`, so a single stream
+   * of addressed chunks can route to it (and any nested frames) by id.
+   */
+  host?: FrameHost;
+  /** Address to register under when `host` is provided. */
+  id?: string;
+}
+
+/**
+ * Routes a flat stream of addressed chunks to the right frame in a (possibly
+ * nested) frame tree. A chunk addressed to a frame that has not registered yet
+ * is buffered and delivered when that frame registers — so server stream order
+ * and client mount order are independent, exactly like the resident-store
+ * readiness model one level up.
+ */
+export interface FrameHost {
+  register(id: string, frame: Frame): void;
+  apply(chunk: FrameChunk): void;
+  get(id: string): Frame | undefined;
+}
+
+export function createFrameHost(): FrameHost {
+  const frames = new Map<string, Frame>();
+  const pending = new Map<string, FrameChunk[]>();
+  return {
+    register(id, frame) {
+      frames.set(id, frame);
+      const buffered = pending.get(id);
+      if (buffered) {
+        pending.delete(id);
+        for (const chunk of buffered) frame.apply(chunk);
+      }
+    },
+    apply(chunk) {
+      const id = chunk.id;
+      if (id === undefined) throw new Error("FrameHost.apply requires chunk.id");
+      const frame = frames.get(id);
+      if (frame) {
+        frame.apply(chunk);
+      } else {
+        let buffered = pending.get(id);
+        if (!buffered) pending.set(id, (buffered = []));
+        buffered.push(chunk);
+      }
+    },
+    get(id) {
+      return frames.get(id);
+    }
+  };
 }
 
 class FrameImpl implements Frame {
@@ -74,10 +142,18 @@ class FrameImpl implements Frame {
   #appliedRootValue: string | undefined;
   #hasContent = false;
   #revealed = new Set<string>();
+  #slots: Record<string, Slot> | undefined;
+  #mountedSlots = new Set<string>();
 
   constructor(boundary: Element, options: FrameOptions = {}) {
     this.#boundary = boundary;
     this.#options = options;
+    this.#slots = options.slots;
+    // Register last, after all fields are initialized: registration may flush
+    // buffered chunks straight into `apply`.
+    if (options.host && options.id !== undefined) {
+      options.host.register(options.id, this);
+    }
   }
 
   get version(): number | undefined {
@@ -133,6 +209,35 @@ class FrameImpl implements Frame {
         this.#options.onApply?.({ version, reason: "reveal" });
       }
     }
+
+    this.#syncSlots();
+  }
+
+  #syncSlots(): void {
+    const slots = this.#slots;
+    if (!slots) return;
+
+    // Discover only this frame's server-owned slot ranges; scanning stops at each
+    // range boundary so we never look inside a client-owned interior (which may
+    // host a nested frame with its own, unrelated slots).
+    const found = new Map<string, Comment>();
+    collectSlots(this.#boundary, found);
+
+    for (const key of Object.keys(slots)) {
+      const start = found.get(key);
+      if (start) {
+        if (!this.#mountedSlots.has(key)) {
+          const content = slots[key]();
+          const nodes = Array.isArray(content) ? content : [content];
+          start.after(...nodes);
+          this.#mountedSlots.add(key);
+        }
+      } else if (this.#mountedSlots.has(key)) {
+        // The slot's range disappeared from the server template; allow a fresh
+        // mount if it later reappears.
+        this.#mountedSlots.delete(key);
+      }
+    }
   }
 
   #applyRoot(html: string): void {
@@ -180,6 +285,25 @@ function parseFragment(html: string): DocumentFragment {
   const template = document.createElement("template");
   template.innerHTML = html;
   return template.content;
+}
+
+/**
+ * Collect this frame's own slot ranges (`proj:<key>:start`) into `out`, keyed by
+ * slot id. Descends through server-owned elements but never into a range's
+ * interior, so slots belonging to nested frames / client content are ignored.
+ */
+function collectSlots(root: Node, out: Map<string, Comment>): void {
+  let n: ChildNode | null = root.firstChild;
+  while (n) {
+    const id = projectionStartId(n);
+    if (id !== null) {
+      if (!out.has(id)) out.set(id, n as Comment);
+      n = afterRange(n, id);
+      continue;
+    }
+    if (n.nodeType === ELEMENT_NODE) collectSlots(n, out);
+    n = n.nextSibling;
+  }
 }
 
 /** Depth-first search for a comment node with exact `data`. */

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { createFrame, type Frame } from "./frame.js";
+import { createFrame, createFrameHost, type Frame } from "./frame.js";
 
 let boundary: HTMLElement;
 
@@ -337,6 +337,202 @@ describe("client-anchor invariant", () => {
     expect(div.innerHTML).toBe(
       "<!--proj:1:start--><span>B</span><!--proj:1:end--><!--proj:0:start--><span>A</span><!--proj:0:end-->"
     );
+  });
+});
+
+describe("client slots", () => {
+  it("fills a server-declared slot with client content", () => {
+    const clientNode = document.createElement("button");
+    clientNode.textContent = "client";
+    const frame = createFrame(boundary, { slots: { "0": () => clientNode } });
+    frame.apply({
+      version: 1,
+      r: { "": html("<div>server<!--proj:0:start--><!--proj:0:end--></div>") }
+    });
+
+    expect(boundary.innerHTML).toBe(
+      "<div>server<!--proj:0:start--><button>client</button><!--proj:0:end--></div>"
+    );
+    expect(clientNode.isConnected).toBe(true);
+  });
+
+  it("mounts each slot once and preserves it across server template updates", () => {
+    let calls = 0;
+    const clientNode = document.createElement("input");
+    clientNode.value = "typed";
+    const frame = createFrame(boundary, {
+      slots: {
+        "0": () => {
+          calls++;
+          return clientNode;
+        }
+      }
+    });
+    frame.apply({
+      version: 1,
+      r: { "": html("<div><h1>A</h1><!--proj:0:start--><!--proj:0:end--></div>") }
+    });
+    frame.apply({
+      version: 2,
+      r: { "": html("<div><h1>B</h1><!--proj:0:start--><!--proj:0:end--></div>") }
+    });
+
+    expect(calls).toBe(1);
+    expect(boundary.querySelector("h1")!.textContent).toBe("B");
+    expect(clientNode.isConnected).toBe(true);
+    expect(clientNode.value).toBe("typed");
+  });
+
+  it("mounts a slot that only appears in a later template version", () => {
+    let calls = 0;
+    const frame = createFrame(boundary, {
+      slots: {
+        "0": () => {
+          calls++;
+          const span = document.createElement("span");
+          span.textContent = "c";
+          return span;
+        }
+      }
+    });
+    frame.apply({ version: 1, r: { "": html("<div>no slot yet</div>") } });
+    expect(calls).toBe(0);
+
+    frame.apply({ version: 2, r: { "": html("<div><!--proj:0:start--><!--proj:0:end--></div>") } });
+    expect(calls).toBe(1);
+    expect(boundary.textContent).toBe("c");
+  });
+
+  it("composes recursively: server template -> client slot -> nested server frame", () => {
+    const replyButton = document.createElement("button");
+    replyButton.textContent = "reply";
+    const innerHost = document.createElement("div");
+    const inner = createFrame(innerHost, { slots: { reply: () => replyButton } });
+
+    const outer = createFrame(boundary, {
+      slots: {
+        children: () => {
+          inner.apply({
+            version: 1,
+            r: {
+              "": html("<section>Comment<!--proj:reply:start--><!--proj:reply:end--></section>")
+            }
+          });
+          return innerHost;
+        }
+      }
+    });
+    outer.apply({
+      version: 1,
+      r: {
+        "": html("<article><h1>Post</h1><!--proj:children:start--><!--proj:children:end--></article>")
+      }
+    });
+
+    expect(boundary.querySelector("article > h1")!.textContent).toBe("Post");
+    expect(boundary.querySelector("section")!.textContent).toContain("Comment");
+    expect(replyButton.isConnected).toBe(true);
+
+    // Update the OUTER template: nested frame and its client button survive.
+    outer.apply({
+      version: 2,
+      r: {
+        "": html(
+          "<article><h1>UPDATED</h1><!--proj:children:start--><!--proj:children:end--></article>"
+        )
+      }
+    });
+    expect(boundary.querySelector("h1")!.textContent).toBe("UPDATED");
+    expect(boundary.querySelector("section")!.textContent).toContain("Comment");
+    expect(replyButton.isConnected).toBe(true);
+
+    // Update the INNER template independently: the client button still survives.
+    inner.apply({
+      version: 2,
+      r: { "": html("<section>EDITED<!--proj:reply:start--><!--proj:reply:end--></section>") }
+    });
+    expect(boundary.querySelector("section")!.textContent).toContain("EDITED");
+    expect(boundary.contains(replyButton)).toBe(true);
+    expect(replyButton.isConnected).toBe(true);
+  });
+});
+
+describe("chunk addressing", () => {
+  it("routes addressed chunks to the right frame by id", () => {
+    const host = createFrameHost();
+    const a = document.createElement("div");
+    const b = document.createElement("div");
+    document.body.append(a, b);
+    createFrame(a, { id: "a", host });
+    createFrame(b, { id: "b", host });
+
+    host.apply({ id: "a", version: 1, r: { "": html("<p>A</p>") } });
+    host.apply({ id: "b", version: 1, r: { "": html("<p>B</p>") } });
+
+    expect(a.innerHTML).toBe("<p>A</p>");
+    expect(b.innerHTML).toBe("<p>B</p>");
+  });
+
+  it("buffers a chunk for a not-yet-registered frame and flushes on register", () => {
+    const host = createFrameHost();
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+
+    // Chunk arrives before the frame exists.
+    host.apply({ id: "late", version: 1, r: { "": html("<p>buffered</p>") } });
+    expect(el.innerHTML).toBe("");
+
+    createFrame(el, { id: "late", host });
+    expect(el.innerHTML).toBe("<p>buffered</p>");
+  });
+
+  it("routes a flat, out-of-order stream through a recursive frame tree", () => {
+    const host = createFrameHost();
+    const replyButton = document.createElement("button");
+    replyButton.textContent = "reply";
+
+    createFrame(boundary, {
+      id: "outer",
+      host,
+      slots: {
+        children: () => {
+          const innerHost = document.createElement("div");
+          // The nested server frame registers itself; any buffered "inner"
+          // chunk flushes into it immediately.
+          createFrame(innerHost, { id: "inner", host, slots: { reply: () => replyButton } });
+          return innerHost;
+        }
+      }
+    });
+
+    // Stream the INNER chunk before the OUTER chunk. Inner cannot exist until
+    // outer renders the slot that creates it, so it is buffered.
+    host.apply({
+      id: "inner",
+      version: 1,
+      r: { "": html("<section>Comment<!--proj:reply:start--><!--proj:reply:end--></section>") }
+    });
+    host.apply({
+      id: "outer",
+      version: 1,
+      r: {
+        "": html("<article><h1>Post</h1><!--proj:children:start--><!--proj:children:end--></article>")
+      }
+    });
+
+    expect(boundary.querySelector("article > h1")!.textContent).toBe("Post");
+    expect(boundary.querySelector("section")!.textContent).toContain("Comment");
+    expect(replyButton.isConnected).toBe(true);
+
+    // Address a later update straight to the nested frame; client button survives.
+    host.apply({
+      id: "inner",
+      version: 2,
+      r: { "": html("<section>EDITED<!--proj:reply:start--><!--proj:reply:end--></section>") }
+    });
+    expect(boundary.querySelector("section")!.textContent).toContain("EDITED");
+    expect(boundary.contains(replyButton)).toBe(true);
+    expect(replyButton.isConnected).toBe(true);
   });
 });
 
