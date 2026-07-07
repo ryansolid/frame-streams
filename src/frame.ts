@@ -263,6 +263,8 @@ class FrameImpl implements Frame {
   #slots: Record<string, Slot> | undefined;
   #mountedSlots = new Set<string>();
   #slotCleanups = new Map<string, Array<() => void>>();
+  #slotArgs = new Map<string, unknown>();
+  #slotRegions = new Map<string, Map<string, { region: HTMLElement; frame: Frame | undefined }>>();
   #disposed = false;
 
   constructor(boundary: Element, options: FrameOptions = {}) {
@@ -347,27 +349,62 @@ class FrameImpl implements Frame {
     for (const key of Object.keys(slots)) {
       const start = found.get(key);
       if (start) {
+        const record = this.#store[`slot:${key}`];
         if (!this.#mountedSlots.has(key)) {
-          const cleanups: Array<() => void> = [];
-          const ctx: SlotContext = { onCleanup: fn => cleanups.push(fn) };
-          // Render-function slots carry a `slot:<key>` args record; direct-insert
-          // slots have none and are invoked with empty props.
-          const record = this.#store[`slot:${key}`] as FrameRecord | undefined;
-          const props =
-            record && record.kind === "slot" ? this.#resolveArgs(record.args, ctx) : {};
-          const content = slots[key](props, ctx);
-          const nodes = Array.isArray(content) ? content : [content];
-          start.after(...nodes);
+          // Direct-insert slots have no `slot:<key>` args record and mount with
+          // empty props; render-function slots mount with resolved props.
+          start.after(...this.#invokeSlot(key, record));
           this.#mountedSlots.add(key);
-          if (cleanups.length) this.#slotCleanups.set(key, cleanups);
+        } else if (record !== this.#slotArgs.get(key)) {
+          // Args changed (including late args arriving after a direct mount):
+          // re-call the render function with new props, replacing the slot's
+          // range interior. Server-content regions are reused (see #resolveArgs),
+          // so re-calling does not recreate or dispose them.
+          this.#replaceRange(key, start, this.#invokeSlot(key, record));
         }
       } else if (this.#mountedSlots.has(key)) {
-        // The slot's range disappeared from the server template: unmount it and
-        // run its cleanups (which cascade to any nested frames it created).
-        this.#mountedSlots.delete(key);
-        this.#runSlotCleanups(key);
+        // The slot's range disappeared from the server template: unmount it,
+        // run cleanups, and dispose any nested regions it owned.
+        this.#unmountSlot(key);
       }
     }
+  }
+
+  /** Invoke a slot's render function with resolved props, returning its nodes. */
+  #invokeSlot(key: string, record: unknown): Node[] {
+    const cleanups = this.#slotCleanups.get(key) ?? [];
+    const ctx: SlotContext = { onCleanup: fn => cleanups.push(fn) };
+    const slotRecord = record as FrameRecord | undefined;
+    const props =
+      slotRecord && slotRecord.kind === "slot" ? this.#resolveArgs(key, slotRecord.args) : {};
+    const content = this.#slots![key](props, ctx);
+    this.#slotArgs.set(key, record);
+    if (cleanups.length) this.#slotCleanups.set(key, cleanups);
+    return Array.isArray(content) ? content : [content];
+  }
+
+  /** Replace the nodes between a slot range's start marker and its end marker. */
+  #replaceRange(key: string, start: Comment, nodes: Node[]): void {
+    const end = `proj:${key}:end`;
+    const parent = start.parentNode!;
+    let n = start.nextSibling;
+    while (n && !(n.nodeType === COMMENT_NODE && (n as Comment).data === end)) {
+      const next = n.nextSibling;
+      parent.removeChild(n);
+      n = next;
+    }
+    for (const node of nodes) parent.insertBefore(node, n);
+  }
+
+  #unmountSlot(key: string): void {
+    this.#mountedSlots.delete(key);
+    this.#runSlotCleanups(key);
+    const regions = this.#slotRegions.get(key);
+    if (regions) {
+      for (const { frame } of regions.values()) frame?.dispose();
+      this.#slotRegions.delete(key);
+    }
+    this.#slotArgs.delete(key);
   }
 
   #runSlotCleanups(key: string): void {
@@ -380,26 +417,33 @@ class FrameImpl implements Frame {
   /**
    * Resolve a slot's raw args into client-facing props:
    *  - data ref `{$ref}`      -> the response-scoped serialized value.
-   *  - frame ref `{$frame}`   -> a fresh host element for a nested frame, so
-   *    server chunks addressed to that id reconcile into it *in place* while
-   *    the client render function is not re-run (the essential seam: the
-   *    server-content insertion point is frame-owned and reconciled).
+   *  - frame ref `{$frame}`   -> a nested reconciled region, **cached per slot**
+   *    so a re-call reuses the same region (its streamed server content survives)
+   *    rather than recreating it. Server chunks addressed to that id reconcile
+   *    into the region in place, independent of the client render function.
    *  - anything else          -> passed through as a literal.
    */
-  #resolveArgs(args: Record<string, unknown>, ctx: SlotContext): Record<string, unknown> {
+  #resolveArgs(slotKey: string, args: Record<string, unknown>): Record<string, unknown> {
     const host = this.#options.host;
+    let regions = this.#slotRegions.get(slotKey);
+    if (!regions) {
+      regions = new Map();
+      this.#slotRegions.set(slotKey, regions);
+    }
     const props: Record<string, unknown> = {};
     for (const key of Object.keys(args)) {
       const value = args[key];
       if (isDataRef(value)) {
         props[key] = host ? host.resolve(value) : undefined;
       } else if (isFrameRef(value)) {
-        const region = document.createElement("div");
-        if (host) {
-          const child = createFrame(region, { id: value.$frame, host });
-          ctx.onCleanup(() => child.dispose());
+        let entry = regions.get(value.$frame);
+        if (!entry) {
+          const region = document.createElement("div");
+          const frame = host ? createFrame(region, { id: value.$frame, host }) : undefined;
+          entry = { region, frame };
+          regions.set(value.$frame, entry);
         }
-        props[key] = region;
+        props[key] = entry.region;
       } else {
         props[key] = value;
       }
@@ -411,6 +455,10 @@ class FrameImpl implements Frame {
     if (this.#disposed) return;
     this.#disposed = true;
     for (const key of [...this.#slotCleanups.keys()]) this.#runSlotCleanups(key);
+    for (const regions of this.#slotRegions.values()) {
+      for (const { frame } of regions.values()) frame?.dispose();
+    }
+    this.#slotRegions.clear();
     this.#mountedSlots.clear();
     const { host, id } = this.#options;
     if (host && id !== undefined) host.unregister(id);

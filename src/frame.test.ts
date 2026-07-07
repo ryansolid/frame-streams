@@ -575,6 +575,89 @@ describe("render-function slots", () => {
     expect(firstP.textContent).toBe("second");
     expect(wrapper.textContent).toContain("Client ida");
   });
+
+  it("re-calls the render function on an args change, preserving the region", () => {
+    const host = createFrameHost();
+    createFrame(boundary, {
+      id: "outer",
+      host,
+      slots: {
+        children: props => {
+          const el = document.createElement("div");
+          el.append("Hello ", (props.name as string) ?? "?", " ");
+          if (props.children) el.append(props.children as Node);
+          return el;
+        }
+      }
+    });
+    host.apply({
+      type: "slot",
+      id: "outer",
+      version: 1,
+      key: "children",
+      args: { name: host.serialize("ida"), children: { $frame: "child" } }
+    });
+    host.apply({
+      type: "html",
+      id: "outer",
+      version: 1,
+      html: "<section><!--proj:children:start--><!--proj:children:end--></section>"
+    });
+    host.apply({ type: "html", id: "child", version: 1, html: "<p>content</p>" });
+
+    const region = boundary.querySelector("section > div > div")!;
+    const p = region.querySelector("p")!;
+    expect(boundary.textContent).toContain("Hello ida");
+
+    // Args change (new data) -> re-call. Client output reflects new data; the
+    // server-content region is reused, not recreated.
+    host.apply({
+      type: "slot",
+      id: "outer",
+      version: 1,
+      key: "children",
+      args: { name: host.serialize("ada"), children: { $frame: "child" } }
+    });
+    expect(boundary.textContent).toContain("Hello ada");
+    expect(boundary.querySelector("section > div > div")).toBe(region);
+    expect(region.querySelector("p")).toBe(p);
+    expect(p.textContent).toBe("content");
+
+    // The region's frame is still live after the re-call: later chunks reconcile.
+    host.apply({ type: "html", id: "child", version: 2, html: "<p>updated</p>" });
+    expect(region.querySelector("p")).toBe(p);
+    expect(p.textContent).toBe("updated");
+  });
+
+  it("mounts with empty props on late args, then re-calls when the args arrive", () => {
+    const host = createFrameHost();
+    createFrame(boundary, {
+      id: "f",
+      host,
+      slots: {
+        label: props => {
+          const b = document.createElement("b");
+          b.textContent = props.text ? `Hi ${props.text}` : "...";
+          return b;
+        }
+      }
+    });
+
+    // Range arrives before the slot args record.
+    host.apply({
+      type: "html",
+      id: "f",
+      version: 1,
+      html: "<p><!--proj:label:start--><!--proj:label:end--></p>"
+    });
+    expect(boundary.innerHTML).toBe("<p><!--proj:label:start--><b>...</b><!--proj:label:end--></p>");
+
+    // Args land later -> re-call with resolved props.
+    host.apply({ type: "slot", id: "f", version: 1, key: "label", args: { text: host.serialize("ida") } });
+    expect(boundary.innerHTML).toBe(
+      "<p><!--proj:label:start--><b>Hi ida</b><!--proj:label:end--></p>"
+    );
+  });
 });
 
 describe("template / block payload mode", () => {
