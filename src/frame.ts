@@ -39,17 +39,78 @@ export type FrameRecord =
   | { kind: "template"; html: string; fields: string[] }
   | { kind: "block"; template: string; values: unknown[] };
 
-/** One incremental write into the resident store for a given `(version)`. */
-export interface FrameChunk {
-  /** Frame address. Required when routing through a {@link FrameHost}; a lone
-   *  `Frame` ignores it (it owns exactly one boundary). */
-  id?: string;
+/**
+ * The resident ("store") form: a batch of record writes for a given `version`,
+ * merged into a frame's authoritative record table. This is what a lone `Frame`
+ * consumes directly.
+ */
+export interface FrameWrite {
   version: number;
   r: Record<string, unknown>;
 }
 
+/**
+ * The transport ("wire") form: a single granular, addressed chunk. A
+ * {@link FrameHost} maps each chunk onto resident-store writes (see
+ * {@link chunkToRecords}) and routes it to the frame named by `id`. The two
+ * forms are deliberately distinct — chunks cross the envelope; writes land in
+ * the store.
+ */
+export type FrameChunk =
+  | { type: "start"; id: string; version: number }
+  | { type: "html"; id: string; version: number; html: string }
+  | { type: "fragment"; id: string; version: number; key: string; parent?: string; html: string }
+  | { type: "reveal"; id: string; version: number; keys: string[]; waitForStyles?: boolean }
+  | { type: "data"; id: string; version: number; key: string; payload: string }
+  | { type: "assets"; id: string; version: number; key: string; modules?: unknown; styles?: string[] }
+  | {
+      type: "slot";
+      id: string;
+      version: number;
+      index: number;
+      prop: string;
+      kind: "jsx" | "render";
+      args?: string;
+    }
+  | { type: "complete"; id: string; version: number }
+  | { type: "error"; id: string; version: number; error: unknown };
+
+/**
+ * Map a wire chunk onto resident-store record writes. Keeps the two forms
+ * aligned in one place: `html` is the root, `fragment` a keyed segment, `reveal`
+ * sets segment gates, and so on. Control chunks (`complete`/`error`) are stored
+ * as flag keys rather than fired as events, consistent with the store model.
+ */
+export function chunkToRecords(chunk: FrameChunk): Record<string, unknown> {
+  switch (chunk.type) {
+    case "start":
+      return {};
+    case "html":
+      return { "": { kind: "html", value: chunk.html } };
+    case "fragment":
+      return { [`seg:${chunk.key}`]: { kind: "html", value: chunk.html } };
+    case "reveal": {
+      const records: Record<string, unknown> = {};
+      for (const key of chunk.keys) records[`seg:${key}:reveal`] = true;
+      return records;
+    }
+    case "data":
+      return { [`data:${chunk.key}`]: { kind: "data", payload: chunk.payload } };
+    case "assets":
+      return { [`seg:${chunk.key}:assets`]: { modules: chunk.modules, styles: chunk.styles } };
+    case "slot":
+      return {
+        [`slot:${chunk.index}`]: { kind: "slot", prop: chunk.prop, render: chunk.kind, args: chunk.args }
+      };
+    case "complete":
+      return { ":complete": true };
+    case "error":
+      return { ":error": chunk.error };
+  }
+}
+
 export interface Frame {
-  apply(chunk: FrameChunk): void;
+  apply(write: FrameWrite): void;
   /** The active version, or `undefined` before the first `apply`. */
   readonly version: number | undefined;
   /** Read-only view of the resident record store for the active version. */
@@ -123,13 +184,15 @@ export interface FrameHost {
 export function createFrameHost(): FrameHost {
   const frames = new Map<string, Frame>();
   const pending = new Map<string, FrameChunk[]>();
+  const deliver = (frame: Frame, chunk: FrameChunk) =>
+    frame.apply({ version: chunk.version, r: chunkToRecords(chunk) });
   return {
     register(id, frame) {
       frames.set(id, frame);
       const buffered = pending.get(id);
       if (buffered) {
         pending.delete(id);
-        for (const chunk of buffered) frame.apply(chunk);
+        for (const chunk of buffered) deliver(frame, chunk);
       }
     },
     unregister(id) {
@@ -137,21 +200,19 @@ export function createFrameHost(): FrameHost {
       pending.delete(id);
     },
     apply(chunk) {
-      const id = chunk.id;
-      if (id === undefined) throw new Error("FrameHost.apply requires chunk.id");
-      const frame = frames.get(id);
+      const frame = frames.get(chunk.id);
       if (frame) {
-        frame.apply(chunk);
+        deliver(frame, chunk);
         return;
       }
       // Buffer until the frame registers, keeping only the newest version's
       // chunks so a stale chunk can never land after the frame appears.
-      const buffered = pending.get(id) ?? [];
+      const buffered = pending.get(chunk.id) ?? [];
       const maxVersion = buffered.reduce((m, c) => Math.max(m, c.version), chunk.version);
       if (chunk.version < maxVersion) return;
       const kept = buffered.filter(c => c.version >= chunk.version);
       kept.push(chunk);
-      pending.set(id, kept);
+      pending.set(chunk.id, kept);
     },
     get(id) {
       return frames.get(id);
@@ -195,9 +256,9 @@ class FrameImpl implements Frame {
     return this.#revealed.has(segment);
   }
 
-  apply(chunk: FrameChunk): void {
+  apply(write: FrameWrite): void {
     if (this.#disposed) return;
-    const v = chunk.version;
+    const v = write.version;
     if (this.#version === undefined) {
       this.#version = v;
     } else if (v < this.#version) {
@@ -211,7 +272,7 @@ class FrameImpl implements Frame {
       this.#revealed = new Set<string>();
     }
 
-    Object.assign(this.#store, chunk.r);
+    Object.assign(this.#store, write.r);
     this.#flush();
   }
 

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { createFrame, createFrameHost, type Frame } from "./frame.js";
+import { chunkToRecords, createFrame, createFrameHost, type Frame } from "./frame.js";
 
 let boundary: HTMLElement;
 
@@ -457,6 +457,43 @@ describe("client slots", () => {
   });
 });
 
+describe("wire chunk format", () => {
+  it("maps each wire chunk type onto resident-store records", () => {
+    expect(chunkToRecords({ type: "start", id: "f", version: 1 })).toEqual({});
+    expect(chunkToRecords({ type: "html", id: "f", version: 1, html: "<p>x</p>" })).toEqual({
+      "": { kind: "html", value: "<p>x</p>" }
+    });
+    expect(
+      chunkToRecords({ type: "fragment", id: "f", version: 1, key: "p1", html: "<i>y</i>" })
+    ).toEqual({ "seg:p1": { kind: "html", value: "<i>y</i>" } });
+    expect(chunkToRecords({ type: "reveal", id: "f", version: 1, keys: ["p1", "p2"] })).toEqual({
+      "seg:p1:reveal": true,
+      "seg:p2:reveal": true
+    });
+    expect(chunkToRecords({ type: "data", id: "f", version: 1, key: "user", payload: "/*s*/" })).toEqual({
+      "data:user": { kind: "data", payload: "/*s*/" }
+    });
+    expect(chunkToRecords({ type: "complete", id: "f", version: 1 })).toEqual({ ":complete": true });
+  });
+
+  it("drives a segment reveal through fragment + reveal wire chunks", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host });
+
+    host.apply({
+      type: "html",
+      id: "f",
+      version: 1,
+      html: "<section><!--frame-fragment:p1--></section>"
+    });
+    host.apply({ type: "fragment", id: "f", version: 1, key: "p1", html: "<p>Loaded</p>" });
+    expect(boundary.innerHTML).toContain("<!--frame-fragment:p1-->");
+
+    host.apply({ type: "reveal", id: "f", version: 1, keys: ["p1"] });
+    expect(boundary.innerHTML).toBe("<section><p>Loaded</p></section>");
+  });
+});
+
 describe("chunk addressing", () => {
   it("routes addressed chunks to the right frame by id", () => {
     const host = createFrameHost();
@@ -466,8 +503,8 @@ describe("chunk addressing", () => {
     createFrame(a, { id: "a", host });
     createFrame(b, { id: "b", host });
 
-    host.apply({ id: "a", version: 1, r: { "": html("<p>A</p>") } });
-    host.apply({ id: "b", version: 1, r: { "": html("<p>B</p>") } });
+    host.apply({ type: "html", id: "a", version: 1, html: "<p>A</p>" });
+    host.apply({ type: "html", id: "b", version: 1, html: "<p>B</p>" });
 
     expect(a.innerHTML).toBe("<p>A</p>");
     expect(b.innerHTML).toBe("<p>B</p>");
@@ -479,7 +516,7 @@ describe("chunk addressing", () => {
     document.body.appendChild(el);
 
     // Chunk arrives before the frame exists.
-    host.apply({ id: "late", version: 1, r: { "": html("<p>buffered</p>") } });
+    host.apply({ type: "html", id: "late", version: 1, html: "<p>buffered</p>" });
     expect(el.innerHTML).toBe("");
 
     createFrame(el, { id: "late", host });
@@ -508,16 +545,16 @@ describe("chunk addressing", () => {
     // Stream the INNER chunk before the OUTER chunk. Inner cannot exist until
     // outer renders the slot that creates it, so it is buffered.
     host.apply({
+      type: "html",
       id: "inner",
       version: 1,
-      r: { "": html("<section>Comment<!--proj:reply:start--><!--proj:reply:end--></section>") }
+      html: "<section>Comment<!--proj:reply:start--><!--proj:reply:end--></section>"
     });
     host.apply({
+      type: "html",
       id: "outer",
       version: 1,
-      r: {
-        "": html("<article><h1>Post</h1><!--proj:children:start--><!--proj:children:end--></article>")
-      }
+      html: "<article><h1>Post</h1><!--proj:children:start--><!--proj:children:end--></article>"
     });
 
     expect(boundary.querySelector("article > h1")!.textContent).toBe("Post");
@@ -526,9 +563,10 @@ describe("chunk addressing", () => {
 
     // Address a later update straight to the nested frame; client button survives.
     host.apply({
+      type: "html",
       id: "inner",
       version: 2,
-      r: { "": html("<section>EDITED<!--proj:reply:start--><!--proj:reply:end--></section>") }
+      html: "<section>EDITED<!--proj:reply:start--><!--proj:reply:end--></section>"
     });
     expect(boundary.querySelector("section")!.textContent).toContain("EDITED");
     expect(boundary.contains(replyButton)).toBe(true);
@@ -542,14 +580,14 @@ describe("frame lifecycle", () => {
     const el = document.createElement("div");
     document.body.appendChild(el);
     const frame = createFrame(el, { id: "x", host });
-    host.apply({ id: "x", version: 1, r: { "": html("<p>a</p>") } });
+    host.apply({ type: "html", id: "x", version: 1, html: "<p>a</p>" });
     expect(el.innerHTML).toBe("<p>a</p>");
 
     frame.dispose();
     expect(host.get("x")).toBeUndefined();
 
     // A later chunk has no registered frame and is buffered, not applied.
-    host.apply({ id: "x", version: 2, r: { "": html("<p>b</p>") } });
+    host.apply({ type: "html", id: "x", version: 2, html: "<p>b</p>" });
     expect(el.innerHTML).toBe("<p>a</p>");
   });
 
@@ -558,10 +596,10 @@ describe("frame lifecycle", () => {
     const el = document.createElement("div");
     document.body.appendChild(el);
 
-    host.apply({ id: "y", version: 1, r: { "": html("<p>v1</p>") } });
-    host.apply({ id: "y", version: 2, r: { "": html("<p>v2</p>") } });
+    host.apply({ type: "html", id: "y", version: 1, html: "<p>v1</p>" });
+    host.apply({ type: "html", id: "y", version: 2, html: "<p>v2</p>" });
     // A late v1 chunk is stale relative to the buffered v2 and is discarded.
-    host.apply({ id: "y", version: 1, r: { "": html("<p>late-v1</p>") } });
+    host.apply({ type: "html", id: "y", version: 1, html: "<p>late-v1</p>" });
 
     createFrame(el, { id: "y", host });
     expect(el.innerHTML).toBe("<p>v2</p>");
@@ -594,22 +632,22 @@ describe("frame lifecycle", () => {
     });
 
     host.apply({
+      type: "html",
       id: "outer",
       version: 1,
-      r: {
-        "": html("<article><!--proj:children:start--><!--proj:children:end--></article>")
-      }
+      html: "<article><!--proj:children:start--><!--proj:children:end--></article>"
     });
     host.apply({
+      type: "html",
       id: "inner",
       version: 1,
-      r: { "": html("<section>c<!--proj:reply:start--><!--proj:reply:end--></section>") }
+      html: "<section>c<!--proj:reply:start--><!--proj:reply:end--></section>"
     });
     expect(host.get("inner")).toBeDefined();
     expect(button.isConnected).toBe(true);
 
     // Outer template drops the slot entirely -> nested frame disposed + unregistered.
-    host.apply({ id: "outer", version: 2, r: { "": html("<article>no slot</article>") } });
+    host.apply({ type: "html", id: "outer", version: 2, html: "<article>no slot</article>" });
     expect(innerDisposed).toBe(true);
     expect(host.get("inner")).toBeUndefined();
     expect(button.isConnected).toBe(false);
