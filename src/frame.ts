@@ -186,6 +186,13 @@ export interface FrameOptions {
   host?: FrameHost;
   /** Address to register under when `host` is provided. */
   id?: string;
+  /**
+   * Internal: resolve a slot callback by prop from the owning frame's slots
+   * (and its ancestors). Threaded into server-content regions so a client slot
+   * revealed inside streamed region content is filled by the same callbacks the
+   * client threaded down — no global registry.
+   */
+  resolveSlot?: (prop: string) => Slot | undefined;
 }
 
 /**
@@ -367,9 +374,13 @@ class FrameImpl implements Frame {
     this.#syncSlots();
   }
 
+  /** Resolve a slot callback by prop: this frame's slots, then ancestors'. */
+  #resolveSlot(prop: string): Slot | undefined {
+    return this.#slots?.[prop] ?? this.#options.resolveSlot?.(prop);
+  }
+
   #syncSlots(): void {
-    const slots = this.#slots;
-    if (!slots) return;
+    if (!this.#slots && !this.#options.resolveSlot) return;
 
     // Range-driven discovery: find every server-owned slot occurrence in this
     // frame's content. An occurrence id is the marker key (e.g. "children" or
@@ -379,8 +390,8 @@ class FrameImpl implements Frame {
     this.#collectSlots(found);
 
     for (const [occurrence, start] of found) {
-      const callback = slots[propOf(occurrence)];
-      if (!callback) continue; // no client impl for this prop in this frame
+      const callback = this.#resolveSlot(propOf(occurrence));
+      if (!callback) continue; // no client impl for this prop up the tree
       const record = this.#store[`slot:${occurrence}`];
       if (!this.#mountedSlots.has(occurrence)) {
         // Direct-insert occurrences have no `slot:<id>` record and mount with
@@ -502,9 +513,12 @@ class FrameImpl implements Frame {
     for (const entry of regions.values()) {
       if (!entry.frame && entry.start.isConnected) {
         // Host buffering means any chunks already addressed to childId flush now.
+        // The region inherits this frame's slot resolution, so client slots
+        // revealed in its streamed content are filled by the threaded callbacks.
         entry.frame = new FrameImpl(null, entry.start, entry.end, {
           id: entry.childId,
-          host: this.#options.host
+          host: this.#options.host,
+          resolveSlot: prop => this.#resolveSlot(prop)
         });
       }
     }

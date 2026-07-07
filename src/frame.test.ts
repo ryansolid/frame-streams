@@ -723,6 +723,59 @@ describe("iterated callback slots", () => {
   });
 });
 
+describe("client slots revealed inside server-content regions", () => {
+  it("fills a nested client slot streamed into a region via the threaded callback", () => {
+    const host = createFrameHost();
+    // One recursive callback: a comment renders its text and its (server) children.
+    createFrame(boundary, {
+      id: "root",
+      host,
+      slots: {
+        comment: props => {
+          const li = document.createElement("li");
+          li.append(props.text as string);
+          if (props.children) li.append(props.children as Node);
+          return li;
+        }
+      }
+    });
+
+    // Root reveals one comment whose children arg is a server-content region.
+    host.apply({
+      type: "slot",
+      id: "root",
+      version: 1,
+      key: "comment#0",
+      args: { text: host.serialize("parent"), children: { $frame: "c0" } }
+    });
+    host.apply({
+      type: "html",
+      id: "root",
+      version: 1,
+      html: "<ul><!--proj:comment#0:start--><!--proj:comment#0:end--></ul>"
+    });
+
+    // Stream into the region content that reveals a NESTED comment occurrence.
+    host.apply({ type: "slot", id: "c0", version: 1, key: "comment#0", args: { text: host.serialize("child") } });
+    host.apply({
+      type: "html",
+      id: "c0",
+      version: 1,
+      html: "<div>body<!--proj:comment#0:start--><!--proj:comment#0:end--></div>"
+    });
+
+    // The nested slot inside the streamed region was filled by the inherited
+    // (threaded) callback — no registry, no separate request.
+    const items = boundary.querySelectorAll("li");
+    expect(items.length).toBe(2);
+    expect(boundary.textContent).toContain("parent");
+    expect(boundary.textContent).toContain("body");
+    expect(boundary.textContent).toContain("child");
+    // The nested comment <li> lives inside the parent comment <li>.
+    expect(items[0].contains(items[1])).toBe(true);
+  });
+});
+
 describe("template / block payload mode", () => {
   it("materializes many block instances from one shared template (markup sent once)", () => {
     const host = createFrameHost();
