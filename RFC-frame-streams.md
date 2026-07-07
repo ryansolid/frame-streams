@@ -145,6 +145,18 @@ client reconciler.
 
 ## First Spike
 
+> **Status: implemented** (this repo, `src/frame.ts`). The standalone client
+> runtime now covers: resident keyed store + versioning + stale discard,
+> partial/streamed writes, async segment reveal with readiness buffering, a
+> zero-allocation projection-preserving reconciler (benchmarked smallest and
+> morphdom-class — see [Frame Reconciliation](#frame-reconciliation)), client
+> slots, recursive server/client composition via a frame host, `id`-addressed
+> chunk routing with buffering, frame lifecycle/disposal, and the granular wire
+> `FrameChunk` format mapped onto resident-store writes. No dependency on
+> `dom-expressions`, Solid, Seroval, or the compiler. What remains is the
+> server producer, real serialization, and the `dom-expressions` integration
+> seam — the point at which the double-data question becomes measurable.
+
 Before implementing `renderToFrameStream`, an insertable value protocol, or any
 `dom-expressions` core integration, build a plain DOM proof of the frame
 mechanism in a separate prototype repo/package. This is intentionally outside
@@ -355,6 +367,34 @@ The exact shape can change. The requirement is that each async chunk carries
 enough location information for the consumer to place it relative to the active
 frame, and that projection/slot chunks follow the same rule.
 
+> **Implemented (spike).** The two forms are kept as distinct types with one
+> translation point, which keeps the wire schema free to change without
+> disturbing the store/reconciler:
+>
+> ```ts
+> // Resident form: a batch of record writes the frame merges + flushes.
+> interface FrameWrite { version: number; r: Record<string, unknown>; }
+>
+> // Wire form: the FrameChunk union above, addressed by id.
+> // One mapping keeps them aligned:
+> function chunkToRecords(chunk: FrameChunk): Record<string, unknown> {
+>   //  html      -> r[""]              = { kind: "html", value }
+>   //  fragment  -> r["seg:<key>"]     = { kind: "html", value }
+>   //  reveal    -> r["seg:<key>:reveal"] = true  (per key)
+>   //  data      -> r["data:<key>"]    = { kind: "data", payload }
+>   //  assets    -> r["seg:<key>:assets"] = { modules, styles }
+>   //  slot      -> r["slot:<index>"]  = { kind: "slot", prop, render, args }
+>   //  complete  -> r[":complete"] = true;  error -> r[":error"] = error
+> }
+> ```
+>
+> A lone `Frame` consumes `FrameWrite` directly; a `FrameHost` consumes wire
+> chunks, maps them through `chunkToRecords`, and routes them (see
+> [Frame Host, Addressing, and Recursive Composition](#frame-host-addressing-and-recursive-composition)).
+> `slot` records are carried but not yet acted on, and `complete`/`error`
+> currently only set flag keys — the readiness model re-derives everything from
+> the store each flush, so there is nothing to "replay."
+
 ### Two identity schemes
 
 The format uses two deliberately distinct identity schemes:
@@ -441,6 +481,51 @@ frame.r["seg:profile"] = {
 - **ops**: renderer operations (create/set/insert/move); may help non-DOM
   renderers but needs different compiler output or HTML-to-op conversion.
 
+## Frame Host, Addressing, and Recursive Composition
+
+A single response streams chunks for a whole tree of frames — a server frame
+whose client projection hosts another server frame, and so on. Those chunks
+arrive as one flat, `id`-addressed stream. A **frame host** owns the id → frame
+registry and routes each chunk to its frame:
+
+```ts
+const host = createFrameHost();
+createFrame(boundary, { id: "outer", host, slots: { children: /* ... */ } });
+host.apply(chunk); // routed to the frame named by chunk.id
+```
+
+Two properties make recursion work without the client hand-wiring the tree:
+
+- **Frames self-register** under their id, including nested frames created inside
+  a parent's client slot. So the client component tree declares *where* a nested
+  frame lives; the server stream addresses it by id.
+- **Buffering is readiness, one level up.** A chunk addressed to a frame that has
+  not registered yet (because its parent has not rendered the slot that creates
+  it) is buffered and delivered the instant that frame registers. This is the
+  same prerequisite-driven model as [chunk readiness](#chunk-readiness-and-buffering)
+  inside a frame, lifted to the frame tree: server stream order and client mount
+  order are independent. Buffering keeps only the newest version's chunks, so a
+  stale chunk can never land after a frame appears.
+
+This was proven in the spike with a deliberately out-of-order stream: the nested
+frame's chunk arrives *before* the chunk that renders the slot creating it, and
+the tree still materializes correctly, preserving client content across
+independent updates addressed to any level.
+
+### Frame lifecycle
+
+Frames are disposable, and disposal cascades through the tree:
+
+- `dispose()` runs the frame's slot cleanups, stops it accepting chunks, and
+  unregisters it from the host (dropping any chunks still buffered for its id).
+- Slots receive an `onCleanup` channel. A slot that created a nested frame
+  disposes it when the slot's range is removed from the server template, so
+  removing a slot tears down everything it owned.
+
+This mirrors the intended `insert`-range ownership: establishing the range,
+owner-scoped cleanup, and disposal all resolve to one lifecycle rather than a
+separate frame-tree bookkeeping layer.
+
 ## Data vs. Control-flow Serialization
 
 Frame streams split the existing stream into two conceptual layers:
@@ -523,6 +608,19 @@ contract:
 - notify/dispose only at the range boundary when a projection disappears.
 
 The frame reconciler must not diff inside a projection range.
+
+### Slots and projections are one primitive
+
+A **slot** (a hole a server template declares for client content) and a
+**projection** (a client-owned range the reconciler protects and rematches) are
+the same thing viewed from opposite ends — one range, `<!--proj:<key>:start-->
+… <!--proj:<key>:end-->`. The server declares the hole; the client fills the
+interior once; the reconciler thereafter treats it as an opaque protected range.
+The spike confirmed this unification: the "slot" fill path and the "projection"
+preserve/rematch path are the same marker range and the same reconciler rule,
+not two mechanisms. Discovery of a frame's own slots is scoped so it never
+descends into a range interior, which is exactly why nested frames' slots are
+invisible to their parent and recursion stays clean.
 
 ### Identity
 
