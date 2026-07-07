@@ -840,6 +840,46 @@ describe("recursive comments (HN-shaped)", () => {
     expect(boundary.textContent).toContain("A1b");
     expect(aKids.hidden).toBe(true);
   });
+
+  it("assembles a deep tree from an out-of-order stream (thread-through streaming)", () => {
+    const host = createFrameHost();
+    createFrame(boundary, {
+      id: "root",
+      host,
+      slots: {
+        comment: props => {
+          const li = document.createElement("li");
+          li.append(props.text as string);
+          const kids = document.createElement("ul");
+          if (props.children) kids.append(props.children as Node);
+          li.append(kids);
+          return li;
+        }
+      }
+    });
+
+    // Stream the DEEPEST levels first — their frames don't exist yet, so the
+    // host buffers these chunks by id.
+    host.apply({ type: "slot", id: "cA1", version: 1, key: "comment#0", args: { text: host.serialize("A1a") } });
+    host.apply({ type: "html", id: "cA1", version: 1, html: projRange("comment#0") });
+    host.apply({ type: "slot", id: "cA", version: 1, key: "comment#0", args: { text: host.serialize("A1"), children: { $frame: "cA1" } } });
+    host.apply({ type: "html", id: "cA", version: 1, html: projRange("comment#0") });
+
+    // Nothing renders yet: the root (which creates the chain) hasn't arrived.
+    expect(boundary.querySelectorAll("li").length).toBe(0);
+
+    // The root arrives last and triggers the cascade: each region binds and its
+    // buffered chunks flush in dependency order, deepest resolving last.
+    host.apply({ type: "slot", id: "root", version: 1, key: "comment#0", args: { text: host.serialize("A"), children: { $frame: "cA" } } });
+    host.apply({ type: "html", id: "root", version: 1, html: `<ul>${projRange("comment#0")}</ul>` });
+
+    expect(boundary.querySelectorAll("li").length).toBe(3);
+    ["A", "A1", "A1a"].forEach(t => expect(boundary.textContent).toContain(t));
+    // Nesting is correct: A contains A1 contains A1a.
+    const [a, a1, a1a] = boundary.querySelectorAll("li");
+    expect(a.contains(a1)).toBe(true);
+    expect(a1.contains(a1a)).toBe(true);
+  });
 });
 
 describe("template / block payload mode", () => {
