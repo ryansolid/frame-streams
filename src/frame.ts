@@ -337,11 +337,13 @@ class FrameImpl implements Frame {
       // Stale write for an older invocation: no live store to land in.
       return;
     } else if (v > this.#version) {
-      // A newer invocation allocates a fresh store and drops the old one.
+      // Policy A: version only guards against stale (older) writes. A newer
+      // version is an in-place update, not a reset — the store, applied-root,
+      // and reveal state are kept so the reconciler morphs server content while
+      // client-owned slots/regions and their state survive (e.g. across a
+      // client-side navigation). Stale discard is handled by the `v < version`
+      // branch above; a genuine teardown is `dispose()`.
       this.#version = v;
-      this.#store = Object.create(null);
-      this.#appliedRootValue = undefined;
-      this.#revealed = new Set<string>();
     }
 
     Object.assign(this.#store, write.r);

@@ -70,6 +70,40 @@ describe("versioning", () => {
   });
 });
 
+describe("version bump preserves client state (policy A)", () => {
+  it("keeps a client slot and its state across a version bump that updates server content", () => {
+    const host = createFrameHost();
+    createFrame(boundary, {
+      id: "f",
+      host,
+      slots: {
+        panel: props => {
+          const input = document.createElement("input");
+          input.value = (props.value as string) ?? "";
+          return input;
+        }
+      }
+    });
+
+    const range = "<!--proj:panel#0:start--><!--proj:panel#0:end-->";
+    host.apply({ type: "slot", id: "f", version: 1, key: "panel#0", args: { value: host.serialize("initial") } });
+    host.apply({ type: "html", id: "f", version: 1, html: `<div><h1>v1</h1>${range}</div>` });
+
+    const input = boundary.querySelector("input")!;
+    // Client-only state that exists in no chunk: the user types into the input.
+    input.value = "user typed";
+
+    // Navigation = a new version with updated server content. The panel's args
+    // are unchanged, so the server does not re-send its slot chunk.
+    host.apply({ type: "html", id: "f", version: 2, html: `<div><h1>v2</h1>${range}</div>` });
+
+    // Server content updated, but the client slot node and its state survive.
+    expect(boundary.querySelector("h1")!.textContent).toBe("v2");
+    expect(boundary.querySelector("input")).toBe(input);
+    expect(input.value).toBe("user typed");
+  });
+});
+
 describe("segment reveal readiness", () => {
   it("reveals when content arrives, then reveal (content -> reveal)", () => {
     const frame = createFrame(boundary);
