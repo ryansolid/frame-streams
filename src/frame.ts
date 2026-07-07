@@ -18,6 +18,8 @@
  * by construction.
  */
 
+import { createSerializer, type SerializedRef } from "./serializer.js";
+
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 const COMMENT_NODE = 8;
@@ -37,7 +39,13 @@ export type FrameRecord =
   | { kind: "html"; value: string }
   | { kind: "data"; payload: string }
   | { kind: "template"; html: string; fields: string[] }
-  | { kind: "block"; template: string; values: unknown[] };
+  | { kind: "block"; template: string; values: unknown[] }
+  | { kind: "slot"; args: Record<string, unknown> };
+
+/** A reference to a nested server-content region, resolved to a frame handle. */
+export interface FrameRef {
+  $frame: string;
+}
 
 /**
  * The resident ("store") form: a batch of record writes for a given `version`,
@@ -63,15 +71,7 @@ export type FrameChunk =
   | { type: "reveal"; id: string; version: number; keys: string[]; waitForStyles?: boolean }
   | { type: "data"; id: string; version: number; key: string; payload: string }
   | { type: "assets"; id: string; version: number; key: string; modules?: unknown; styles?: string[] }
-  | {
-      type: "slot";
-      id: string;
-      version: number;
-      index: number;
-      prop: string;
-      kind: "jsx" | "render";
-      args?: string;
-    }
+  | { type: "slot"; id: string; version: number; key: string; args: Record<string, unknown> }
   | { type: "template"; id: string; version: number; key: string; html: string; fields: string[] }
   | { type: "block"; id: string; version: number; key: string; template: string; values: unknown[] }
   | { type: "complete"; id: string; version: number }
@@ -101,9 +101,10 @@ export function chunkToRecords(chunk: FrameChunk): Record<string, unknown> {
     case "assets":
       return { [`seg:${chunk.key}:assets`]: { modules: chunk.modules, styles: chunk.styles } };
     case "slot":
-      return {
-        [`slot:${chunk.index}`]: { kind: "slot", prop: chunk.prop, render: chunk.kind, args: chunk.args }
-      };
+      // A named slot invocation: the client render function for `key` is called
+      // with these (resolved) args. Data args are serializer refs; server-content
+      // args are frame refs resolved to nested reconciled regions.
+      return { [`slot:${chunk.key}`]: { kind: "slot", args: chunk.args } };
     case "template":
       // Static markup sent once, stored under `tpl:<key>`; block instances
       // reference it so repeated structures never re-send their markup.
@@ -155,7 +156,16 @@ export interface SlotContext {
   onCleanup(fn: () => void): void;
 }
 
-export type Slot = (ctx: SlotContext) => Node | Node[];
+/**
+ * A slot's client content. Two co-equal forms, one signature:
+ *  - direct-insert: ignores `props`, returns client-owned content the server
+ *    only marked a position for.
+ *  - render function: uses `props` — data args (resolved values) and
+ *    server-content args (nested reconciled regions) the server passed in.
+ * Updates are modeled agnostically as re-calling with new props; a reactive
+ * adapter (Solid) would instead update proxied props without re-running.
+ */
+export type Slot = (props: Record<string, unknown>, ctx: SlotContext) => Node | Node[];
 
 export interface FrameOptions {
   /**
@@ -191,11 +201,15 @@ export interface FrameHost {
   unregister(id: string): void;
   apply(chunk: FrameChunk): void;
   get(id: string): Frame | undefined;
+  /** Response-scoped data table (mock Seroval): record a value, resolve a ref. */
+  serialize(value: unknown): SerializedRef;
+  resolve(ref: SerializedRef): unknown;
 }
 
 export function createFrameHost(): FrameHost {
   const frames = new Map<string, Frame>();
   const pending = new Map<string, FrameChunk[]>();
+  const data = createSerializer();
   const deliver = (frame: Frame, chunk: FrameChunk) =>
     frame.apply({ version: chunk.version, r: chunkToRecords(chunk) });
   return {
@@ -228,6 +242,12 @@ export function createFrameHost(): FrameHost {
     },
     get(id) {
       return frames.get(id);
+    },
+    serialize(value) {
+      return data.serialize(value);
+    },
+    resolve(ref) {
+      return data.resolve(ref);
     }
   };
 }
@@ -330,7 +350,12 @@ class FrameImpl implements Frame {
         if (!this.#mountedSlots.has(key)) {
           const cleanups: Array<() => void> = [];
           const ctx: SlotContext = { onCleanup: fn => cleanups.push(fn) };
-          const content = slots[key](ctx);
+          // Render-function slots carry a `slot:<key>` args record; direct-insert
+          // slots have none and are invoked with empty props.
+          const record = this.#store[`slot:${key}`] as FrameRecord | undefined;
+          const props =
+            record && record.kind === "slot" ? this.#resolveArgs(record.args, ctx) : {};
+          const content = slots[key](props, ctx);
           const nodes = Array.isArray(content) ? content : [content];
           start.after(...nodes);
           this.#mountedSlots.add(key);
@@ -350,6 +375,36 @@ class FrameImpl implements Frame {
     if (!cleanups) return;
     this.#slotCleanups.delete(key);
     for (const fn of cleanups) fn();
+  }
+
+  /**
+   * Resolve a slot's raw args into client-facing props:
+   *  - data ref `{$ref}`      -> the response-scoped serialized value.
+   *  - frame ref `{$frame}`   -> a fresh host element for a nested frame, so
+   *    server chunks addressed to that id reconcile into it *in place* while
+   *    the client render function is not re-run (the essential seam: the
+   *    server-content insertion point is frame-owned and reconciled).
+   *  - anything else          -> passed through as a literal.
+   */
+  #resolveArgs(args: Record<string, unknown>, ctx: SlotContext): Record<string, unknown> {
+    const host = this.#options.host;
+    const props: Record<string, unknown> = {};
+    for (const key of Object.keys(args)) {
+      const value = args[key];
+      if (isDataRef(value)) {
+        props[key] = host ? host.resolve(value) : undefined;
+      } else if (isFrameRef(value)) {
+        const region = document.createElement("div");
+        if (host) {
+          const child = createFrame(region, { id: value.$frame, host });
+          ctx.onCleanup(() => child.dispose());
+        }
+        props[key] = region;
+      } else {
+        props[key] = value;
+      }
+    }
+    return props;
   }
 
   dispose(): void {
@@ -439,6 +494,14 @@ export function createFrame(boundary: Element, options?: FrameOptions): Frame {
 function segmentName(key: string): string | null {
   const m = /^seg:([^:]+)$/.exec(key);
   return m ? m[1] : null;
+}
+
+function isDataRef(value: unknown): value is SerializedRef {
+  return typeof value === "object" && value !== null && typeof (value as SerializedRef).$ref === "string";
+}
+
+function isFrameRef(value: unknown): value is FrameRef {
+  return typeof value === "object" && value !== null && typeof (value as FrameRef).$frame === "string";
 }
 
 /** Parse an HTML string into a document fragment, preserving comments. */

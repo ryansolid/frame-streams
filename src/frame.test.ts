@@ -494,6 +494,89 @@ describe("wire chunk format", () => {
   });
 });
 
+describe("render-function slots", () => {
+  it("invokes a render-fn slot with a resolved data prop", () => {
+    const host = createFrameHost();
+    const ref = host.serialize({ label: "Hi" });
+
+    createFrame(boundary, {
+      id: "f",
+      host,
+      slots: {
+        greeting: props => {
+          const b = document.createElement("b");
+          b.textContent = (props.data as { label: string }).label;
+          return b;
+        }
+      }
+    });
+
+    host.apply({ type: "slot", id: "f", version: 1, key: "greeting", args: { data: ref } });
+    host.apply({
+      type: "html",
+      id: "f",
+      version: 1,
+      html: "<p><!--proj:greeting:start--><!--proj:greeting:end--></p>"
+    });
+
+    expect(boundary.innerHTML).toBe(
+      "<p><!--proj:greeting:start--><b>Hi</b><!--proj:greeting:end--></p>"
+    );
+  });
+
+  it("reconciles a server-content prop in place while the client output is preserved", () => {
+    const host = createFrameHost();
+    const nameRef = host.serialize("ida");
+
+    // props.children is the server-content region; the client renders around it.
+    createFrame(boundary, {
+      id: "outer",
+      host,
+      slots: {
+        children: props => {
+          const el = document.createElement("div");
+          el.append("Client ", props.name as string, " ");
+          el.append(props.children as Node);
+          return el;
+        }
+      }
+    });
+
+    host.apply({
+      type: "slot",
+      id: "outer",
+      version: 1,
+      key: "children",
+      args: { name: nameRef, children: { $frame: "child" } }
+    });
+    host.apply({
+      type: "html",
+      id: "outer",
+      version: 1,
+      html: "<section><!--proj:children:start--><!--proj:children:end--></section>"
+    });
+
+    // Server streams the nested region's content, then updates it.
+    host.apply({ type: "html", id: "child", version: 1, html: "<p>first</p>" });
+
+    const wrapper = boundary.querySelector("section > div")!;
+    const region = wrapper.querySelector("div")!;
+    const firstP = region.querySelector("p")!;
+    expect(wrapper.textContent).toContain("Client ida");
+    expect(firstP.textContent).toBe("first");
+
+    host.apply({ type: "html", id: "child", version: 2, html: "<p>second</p>" });
+
+    // The client render output is not re-run: same wrapper, same region node,
+    // and the server content morphed in place (same <p> element, new text).
+    expect(boundary.querySelector("section > div")).toBe(wrapper);
+    expect(wrapper.querySelector("div")).toBe(region);
+    expect(region.querySelector("p")).toBe(firstP);
+    expect(firstP.textContent).toBe("second");
+    expect(wrapper.textContent).toContain("Client ida");
+  });
+});
+
 describe("template / block payload mode", () => {
   it("materializes many block instances from one shared template (markup sent once)", () => {
     const host = createFrameHost();
@@ -685,7 +768,7 @@ describe("frame lifecycle", () => {
       id: "outer",
       host,
       slots: {
-        children: ctx => {
+        children: (_props, ctx) => {
           const innerHost = document.createElement("div");
           const inner = createFrame(innerHost, {
             id: "inner",
