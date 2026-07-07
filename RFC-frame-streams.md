@@ -145,16 +145,32 @@ client reconciler.
 
 ## First Spike
 
-> **Status: implemented** (this repo, `src/frame.ts`). The standalone client
-> runtime now covers: resident keyed store + versioning + stale discard,
-> partial/streamed writes, async segment reveal with readiness buffering, a
-> zero-allocation projection-preserving reconciler (benchmarked smallest and
-> morphdom-class — see [Frame Reconciliation](#frame-reconciliation)), client
-> slots, recursive server/client composition via a frame host, `id`-addressed
-> chunk routing with buffering, frame lifecycle/disposal, and the granular wire
-> `FrameChunk` format mapped onto resident-store writes. No dependency on
-> `dom-expressions`, Solid, Seroval, or the compiler. What remains is the
-> server producer, real serialization, and the `dom-expressions` integration
+> **Status: implemented and extended well past the original spike** (this repo,
+> `src/frame.ts`, `src/serializer.ts`, `src/producer.ts`). Covered:
+>
+> - resident keyed store, versioning as a stale-guard (policy A — a bump never
+>   resets, so client state survives navigation), partial/streamed writes;
+> - async segment reveal with readiness buffering, including inside nested
+>   regions;
+> - a zero-allocation, range-aware, projection-preserving reconciler (benchmarked
+>   smallest and morphdom-class — see [Frame Reconciliation](#frame-reconciliation));
+> - the full [client fill model](#the-client-fill-model-implemented): direct-insert
+>   and render-function slots as one callback primitive, a data + server-content
+>   args channel, wrapper-free marker-range server-content regions, multi-instance
+>   callbacks (iteration), occurrence reorder (state-follows-id), re-call on args
+>   change, and slot resolution threaded down the tree (no `use client` registry);
+> - recursive server/client/server composition via a `FrameHost` with `id`-addressed
+>   routing and out-of-order buffering — proven with an HN-shaped recursive-comments
+>   test (iteration × recursion × client-only collapse preserved across a server
+>   update);
+> - a mock serializer (response-scoped, referential dedupe) standing in for Seroval,
+>   template/block markup dedup, and frame lifecycle/disposal with cascading cleanup;
+> - a server [producer spike](#producer--consumer-api) (`renderToFrameStream`) closing
+>   the produce → host → client loop with generated (not hand-authored) chunks.
+>
+> No dependency on `dom-expressions`, Solid, Seroval, or the compiler. What
+> remains: the SSR envelope + hydration handoff, real Seroval, `moveBefore` as a
+> progressive enhancement for reorder focus, and the `dom-expressions` integration
 > seam — the point at which the double-data question becomes measurable.
 
 Before implementing `renderToFrameStream`, an insertable value protocol, or any
@@ -231,6 +247,18 @@ consumeFrameStream(boundary, stream);
 - **Envelope adapters**: the same logical chunks are consumed with different
   envelopes — folded into initial SSR, returned from an API/server-function
   response, or consumed directly in same-process tests.
+
+> **Producer spike (implemented, no JSX compiler).** A `renderToFrameStream`
+> builder lets server code emit the wire `FrameChunk` sequence directly:
+> `html`, `slot(key, args)`, `data(value) -> {$ref}` (response-scoped, deduped),
+> `frame(render) -> {$frame}` for a nested server frame addressed by id, and
+> `fragment`/`reveal` for async segments. Output is a plain, transport-agnostic
+> chunk array; in-process tests feed it straight to a `FrameHost`. The full
+> produce → host → client loop is proven with a recursive comment tree — the
+> producer emits children before parents (exercising out-of-order buffering),
+> the client's one `comment` callback renders the tree, and a repeated value
+> dedupes to a single serialized ref across the stream. This validates the
+> renderer/transport split before any real JSX-SSR sink extraction.
 
 ### Opt-in insertable / SSR value protocol
 
@@ -413,6 +441,22 @@ client-owned projections are positional so state follows position on update.
 Every invocation carries a boundary `id` and a `version` (request id).
 Projection indexes are stable within an invocation. When a newer invocation
 starts, late chunks from older invocations must be ignored.
+
+> **Implemented — version is a stale-guard, not a reset (policy A).** A version
+> bump does **not** wipe the resident store or reset applied/reveal state; it
+> only advances the current version so that writes tagged *older* than it are
+> discarded. Newer writes apply in place, so the reconciler morphs server
+> content while client-owned slots/regions and their state survive — which is
+> what makes a client-side navigation (a new version on a persistent frame)
+> preserve local state, per the north-star invariant. An earlier design wiped
+> the store on bump; that desynced the slot bookkeeping from the store and
+> destroyed client state (a spurious empty re-call recreated the slot's DOM), so
+> it was removed. A genuine teardown is `dispose()`, not a version bump. Two
+> consequences to note: the store only grows across versions (stale server
+> records linger but cannot apply without their structural prerequisites), and
+> re-call still triggers on args-record *identity*, so a redundant resend of an
+> unchanged slot chunk would cause one spurious re-call (a value/version check
+> would remove that).
 
 ### Chunk readiness and buffering
 
@@ -622,6 +666,62 @@ not two mechanisms. Discovery of a frame's own slots is scoped so it never
 descends into a range interior, which is exactly why nested frames' slots are
 invisible to their parent and recursion stays clean.
 
+### The client fill model (implemented)
+
+The spike built out the full slot model. Its shape, and the reasons behind it:
+
+**Two co-equal slot kinds, one primitive.** A slot is a client callback
+`(props, ctx) => nodes`:
+
+- **Direct-insert** — the server passes no props; the marker is just a position
+  the client fills with its own content (`props` is empty).
+- **Render function** — the server invokes it with args: *data* (`props.name`)
+  and *server-rendered content* (`props.children`). The client renders around
+  them.
+
+The server chooses which by whether it emits a `slot` invocation chunk with
+args. Both fill the same protected range.
+
+**No `use client`; slots are threaded, not referenced.** Client callbacks are
+not resolved through a global client-reference manifest. They are threaded down
+the single tree: a frame's slot resolution walks its own slots, then its
+ancestors'. A server-content region therefore inherits the callbacks the client
+threaded in, so a client slot revealed *inside streamed region content* is
+filled by that inherited callback — no registry, no separate request. Client
+slots are placeholders the client fills (during SSR or on the client),
+symmetric to server components being placeholders the server fills; neither
+sends data back to the server.
+
+**A callback can be invoked many times (iteration).** `items.map(c =>
+props.comment(c))` produces N positional occurrences of one callback. An
+occurrence id is the marker key (`comment#0`), and the callback is resolved by
+its *prop* (the part before `#`). Each occurrence has its own args, its own
+server-content region, and its own re-call lifecycle; discovery is range-driven
+(find every occurrence, resolve its callback), so occurrences can appear
+dynamically as content streams in.
+
+**Two argument kinds cross the seam:**
+
+- *data* — serialized to a `{$ref}` and resolved on the client (see
+  [Shared Serialization Substrate](#shared-serialization-substrate)).
+- *server content* — a nested reconciled region delivered as a **marker range**
+  (no wrapper element). The client places it; server chunks addressed to that
+  region reconcile into it in place. This is where the server/client/server
+  recursion happens, and it keeps the server a single tree with no waterfall:
+  the `children` arg is *already-rendered* server content delivered proactively,
+  not a request.
+
+**Updates are re-call; server-content updates are not.** The frame models a data
+update as re-calling the callback with new props (React re-renders; a reactive
+adapter like Solid instead updates proxied props without re-running). A re-call
+reuses the occurrence's cached server-content regions, so it delivers new props
+without recreating or disposing those regions. Crucially, streamed updates to a
+server-content region are addressed to *its* frame and reconcile in place with
+**no** re-call of any ancestor callback — the "reconcile at the insertion point
+even while props stream" contract. Preserving per-callback client state across a
+*data* re-call is the adapter's job (Solid fine-grain / React hooks); the frame
+preserves server regions and client-owned DOM ranges, not closure state.
+
 ### Identity
 
 Use **projection occurrence index** as the base identity. A factory like:
@@ -654,6 +754,15 @@ must not be required for the base model.
 > Because server-controlled reordering silently migrates client-owned state, the
 > reconciler's first-class test cases must include a conditional/reordering
 > projection, not only text/attribute patching.
+
+> **Implemented.** The occurrence id in the marker *is* the identity, so the id
+> scheme the producer chooses selects the behavior: index-style ids
+> (`comment#0`) with shifted args give positional (state-follows-position);
+> stable ids give keyed (state-follows-id). The reorder case is covered — moving
+> a marked range carries its client node identity and state to the new position
+> with no re-call. The known cost: moving a range with plain `insertBefore`
+> drops focus/selection inside it; only `moveBefore` avoids that, and it is not
+> Baseline (see [`moveBefore` is a progressive enhancement](#movebefore-is-a-progressive-enhancement-not-a-dependency)).
 
 ### Render props are the explicit server-to-client channel
 
@@ -1069,11 +1178,14 @@ space for each.
 ## Open Questions
 
 1. Is positional projection identity sufficient, or is a keyed projection helper
-   needed in v1 for common reordering cases? Note the correctness stakes: with
-   positional identity no client range ever moves, so focus/selection/media are
-   preserved on all browsers; a keyed reorder physically moves a client range,
-   which loses that state everywhere `moveBefore` is unavailable (see the
-   reconciliation invariant and open question 7).
+   needed in v1 for common reordering cases? *Partly resolved:* the occurrence id
+   in the marker is the identity, so both are supported by the id scheme the
+   producer chooses (index-style ids + shifted args = positional; stable ids =
+   keyed) with no extra mechanism. The open part is the correctness stakes of the
+   keyed path: positional identity never moves a client range (focus/selection/
+   media preserved everywhere), while a keyed reorder physically moves a range and
+   loses that state wherever `moveBefore` is unavailable (see open question 7).
+   Which should be the default authoring model remains open.
 2. Is the "uncertain before flush" projection escape hatch rare in real Solid
    Suspense usage, or common enough to undermine the no-double-serialize
    invariant?
