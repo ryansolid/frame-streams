@@ -880,6 +880,49 @@ describe("recursive comments (HN-shaped)", () => {
     expect(a.contains(a1)).toBe(true);
     expect(a1.contains(a1a)).toBe(true);
   });
+
+  it("reveals an async segment (containing a client slot) inside a threaded region", () => {
+    const host = createFrameHost();
+    createFrame(boundary, {
+      id: "root",
+      host,
+      slots: {
+        comment: props => {
+          const li = document.createElement("li");
+          li.append(props.text as string);
+          const kids = document.createElement("div");
+          if (props.children) kids.append(props.children as Node);
+          li.append(kids);
+          return li;
+        }
+      }
+    });
+
+    host.apply({ type: "slot", id: "root", version: 1, key: "comment#0", args: { text: host.serialize("A"), children: { $frame: "cA" } } });
+    host.apply({ type: "html", id: "root", version: 1, html: `<ul>${projRange("comment#0")}</ul>` });
+
+    // The region's own content has an async segment placeholder.
+    host.apply({ type: "html", id: "cA", version: 1, html: "<div>body<!--frame-fragment:more--></div>" });
+    // Args for the lazy child arrive before the segment is revealed.
+    host.apply({ type: "slot", id: "cA", version: 1, key: "comment#0", args: { text: host.serialize("lazy") } });
+
+    // Segment not yet revealed: body is shown, the lazy child is not.
+    expect(boundary.textContent).toContain("body");
+    expect(boundary.textContent).not.toContain("lazy");
+    expect(boundary.innerHTML).toContain("<!--frame-fragment:more-->");
+
+    // The segment content (which itself contains a client slot) streams in, then
+    // its reveal gate. On reveal the segment materializes and its client slot is
+    // filled by the threaded callback.
+    host.apply({ type: "fragment", id: "cA", version: 1, key: "more", html: `<ul>${projRange("comment#0")}</ul>` });
+    host.apply({ type: "reveal", id: "cA", version: 1, keys: ["more"] });
+
+    expect(boundary.textContent).toContain("lazy");
+    expect(boundary.querySelectorAll("li").length).toBe(2);
+    // The lazy comment lives inside the revealed segment, inside A.
+    const [a, lazy] = boundary.querySelectorAll("li");
+    expect(a.contains(lazy)).toBe(true);
+  });
 });
 
 describe("template / block payload mode", () => {
