@@ -660,6 +660,69 @@ describe("render-function slots", () => {
   });
 });
 
+describe("iterated callback slots", () => {
+  const commentSlot = {
+    comment: (props: Record<string, unknown>) => {
+      const li = document.createElement("li");
+      li.textContent = (props.text as string) ?? "?";
+      return li;
+    }
+  };
+  const listHtml = (n: number) =>
+    "<ul>" +
+    Array.from({ length: n }, (_, i) => `<!--proj:comment#${i}:start--><!--proj:comment#${i}:end-->`).join("") +
+    "</ul>";
+
+  it("invokes one callback per occurrence (iteration)", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host, slots: commentSlot });
+
+    ["first", "second", "third"].forEach((text, i) => {
+      host.apply({ type: "slot", id: "f", version: 1, key: `comment#${i}`, args: { text: host.serialize(text) } });
+    });
+    host.apply({ type: "html", id: "f", version: 1, html: listHtml(3) });
+
+    const items = [...boundary.querySelectorAll("li")];
+    expect(items.map(li => li.textContent)).toEqual(["first", "second", "third"]);
+  });
+
+  it("re-calls only the changed occurrence, preserving its siblings", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host, slots: commentSlot });
+    ["first", "second", "third"].forEach((text, i) => {
+      host.apply({ type: "slot", id: "f", version: 1, key: `comment#${i}`, args: { text: host.serialize(text) } });
+    });
+    host.apply({ type: "html", id: "f", version: 1, html: listHtml(3) });
+
+    const before = [...boundary.querySelectorAll("li")];
+    host.apply({ type: "slot", id: "f", version: 1, key: "comment#1", args: { text: host.serialize("SECOND") } });
+    const after = [...boundary.querySelectorAll("li")];
+
+    expect(after[0]).toBe(before[0]);
+    expect(after[2]).toBe(before[2]);
+    expect(after[1]).not.toBe(before[1]);
+    expect(after.map(li => li.textContent)).toEqual(["first", "SECOND", "third"]);
+  });
+
+  it("unmounts an occurrence when its range disappears", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host, slots: commentSlot });
+    ["first", "second", "third"].forEach((text, i) => {
+      host.apply({ type: "slot", id: "f", version: 1, key: `comment#${i}`, args: { text: host.serialize(text) } });
+    });
+    host.apply({ type: "html", id: "f", version: 1, html: listHtml(3) });
+    const first = boundary.querySelector("li")!;
+
+    // Same-version root update dropping the last occurrence.
+    host.apply({ type: "html", id: "f", version: 1, html: listHtml(2) });
+
+    const items = [...boundary.querySelectorAll("li")];
+    expect(items.length).toBe(2);
+    expect(items[0]).toBe(first);
+    expect(items.map(li => li.textContent)).toEqual(["first", "second"]);
+  });
+});
+
 describe("template / block payload mode", () => {
   it("materializes many block instances from one shared template (markup sent once)", () => {
     const host = createFrameHost();

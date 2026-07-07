@@ -371,48 +371,47 @@ class FrameImpl implements Frame {
     const slots = this.#slots;
     if (!slots) return;
 
-    // Discover only this frame's server-owned slot ranges; scanning stops at each
-    // range boundary so we never look inside a client-owned interior (which may
-    // host a nested frame with its own, unrelated slots).
+    // Range-driven discovery: find every server-owned slot occurrence in this
+    // frame's content. An occurrence id is the marker key (e.g. "children" or
+    // "comment#0"); the callback is looked up by its prop — the part before
+    // "#" — so one callback services N occurrences from an iterated render prop.
     const found = new Map<string, Comment>();
     this.#collectSlots(found);
 
-    for (const key of Object.keys(slots)) {
-      const start = found.get(key);
-      if (start) {
-        const record = this.#store[`slot:${key}`];
-        if (!this.#mountedSlots.has(key)) {
-          // Direct-insert slots have no `slot:<key>` args record and mount with
-          // empty props; render-function slots mount with resolved props.
-          start.after(...this.#invokeSlot(key, record));
-          this.#mountedSlots.add(key);
-          this.#bindRegions(key);
-        } else if (record !== this.#slotArgs.get(key)) {
-          // Args changed (including late args arriving after a direct mount):
-          // re-call the render function with new props, replacing the slot's
-          // range interior. Server-content regions are reused (see #resolveArgs),
-          // so re-calling does not recreate or dispose them.
-          this.#replaceRange(key, start, this.#invokeSlot(key, record));
-          this.#bindRegions(key);
-        }
-      } else if (this.#mountedSlots.has(key)) {
-        // The slot's range disappeared from the server template: unmount it,
-        // run cleanups, and dispose any nested regions it owned.
-        this.#unmountSlot(key);
+    for (const [occurrence, start] of found) {
+      const callback = slots[propOf(occurrence)];
+      if (!callback) continue; // no client impl for this prop in this frame
+      const record = this.#store[`slot:${occurrence}`];
+      if (!this.#mountedSlots.has(occurrence)) {
+        // Direct-insert occurrences have no `slot:<id>` record and mount with
+        // empty props; render-function occurrences mount with resolved props.
+        start.after(...this.#invokeSlot(occurrence, callback, record));
+        this.#mountedSlots.add(occurrence);
+        this.#bindRegions(occurrence);
+      } else if (record !== this.#slotArgs.get(occurrence)) {
+        // Args changed (incl. late args): re-call this occurrence only, reusing
+        // its cached server-content regions.
+        this.#replaceRange(occurrence, start, this.#invokeSlot(occurrence, callback, record));
+        this.#bindRegions(occurrence);
       }
+    }
+
+    // Unmount occurrences whose range has disappeared from the server content.
+    for (const occurrence of [...this.#mountedSlots]) {
+      if (!found.has(occurrence)) this.#unmountSlot(occurrence);
     }
   }
 
-  /** Invoke a slot's render function with resolved props, returning its nodes. */
-  #invokeSlot(key: string, record: unknown): Node[] {
-    const cleanups = this.#slotCleanups.get(key) ?? [];
+  /** Invoke a slot occurrence's callback with resolved props, returning nodes. */
+  #invokeSlot(occurrence: string, callback: Slot, record: unknown): Node[] {
+    const cleanups = this.#slotCleanups.get(occurrence) ?? [];
     const ctx: SlotContext = { onCleanup: fn => cleanups.push(fn) };
     const slotRecord = record as FrameRecord | undefined;
     const props =
-      slotRecord && slotRecord.kind === "slot" ? this.#resolveArgs(key, slotRecord.args) : {};
-    const content = this.#slots![key](props, ctx);
-    this.#slotArgs.set(key, record);
-    if (cleanups.length) this.#slotCleanups.set(key, cleanups);
+      slotRecord && slotRecord.kind === "slot" ? this.#resolveArgs(occurrence, slotRecord.args) : {};
+    const content = callback(props, ctx);
+    this.#slotArgs.set(occurrence, record);
+    if (cleanups.length) this.#slotCleanups.set(occurrence, cleanups);
     return Array.isArray(content) ? content : [content];
   }
 
@@ -645,6 +644,12 @@ export function createFrame(boundary: Element, options?: FrameOptions): Frame {
 function segmentName(key: string): string | null {
   const m = /^seg:([^:]+)$/.exec(key);
   return m ? m[1] : null;
+}
+
+/** The prop name for a slot occurrence id: `comment#0` -> `comment`, `x` -> `x`. */
+function propOf(occurrence: string): string {
+  const hash = occurrence.indexOf("#");
+  return hash === -1 ? occurrence : occurrence.slice(0, hash);
 }
 
 function isDataRef(value: unknown): value is SerializedRef {
