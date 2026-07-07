@@ -252,8 +252,22 @@ export function createFrameHost(): FrameHost {
   };
 }
 
+/** A cached server-content region: the marker range and its bound nested frame. */
+interface SlotRegion {
+  childId: string;
+  start: Comment;
+  end: Comment;
+  frame: Frame | undefined;
+}
+
 class FrameImpl implements Frame {
-  #boundary: Element;
+  // A frame renders either into an element (element boundary: #start/#end null)
+  // or between two comment markers within some parent (range boundary). The
+  // parent of a range boundary is derived live from the start marker, so the
+  // range can be moved (e.g. re-placed by a client re-call) without rebinding.
+  #element: Element | null;
+  #start: Comment | null;
+  #end: Comment | null;
   #options: FrameOptions;
   #version: number | undefined;
   #store: Record<string, unknown> = Object.create(null);
@@ -264,11 +278,18 @@ class FrameImpl implements Frame {
   #mountedSlots = new Set<string>();
   #slotCleanups = new Map<string, Array<() => void>>();
   #slotArgs = new Map<string, unknown>();
-  #slotRegions = new Map<string, Map<string, { region: HTMLElement; frame: Frame | undefined }>>();
+  #slotRegions = new Map<string, Map<string, SlotRegion>>();
   #disposed = false;
 
-  constructor(boundary: Element, options: FrameOptions = {}) {
-    this.#boundary = boundary;
+  constructor(
+    element: Element | null,
+    start: Comment | null,
+    end: Comment | null,
+    options: FrameOptions = {}
+  ) {
+    this.#element = element;
+    this.#start = start;
+    this.#end = end;
     this.#options = options;
     this.#slots = options.slots;
     // Register last, after all fields are initialized: registration may flush
@@ -276,6 +297,16 @@ class FrameImpl implements Frame {
     if (options.host && options.id !== undefined) {
       options.host.register(options.id, this);
     }
+  }
+
+  /** The node content lives in (element itself, or the range markers' parent). */
+  #parent(): Node {
+    return this.#element ?? this.#start!.parentNode!;
+  }
+
+  /** First content node (or `#end`/null when empty). */
+  #firstContent(): ChildNode | null {
+    return this.#start ? this.#start.nextSibling : this.#parent().firstChild;
   }
 
   get version(): number | undefined {
@@ -344,7 +375,7 @@ class FrameImpl implements Frame {
     // range boundary so we never look inside a client-owned interior (which may
     // host a nested frame with its own, unrelated slots).
     const found = new Map<string, Comment>();
-    collectSlots(this.#boundary, found);
+    this.#collectSlots(found);
 
     for (const key of Object.keys(slots)) {
       const start = found.get(key);
@@ -355,12 +386,14 @@ class FrameImpl implements Frame {
           // empty props; render-function slots mount with resolved props.
           start.after(...this.#invokeSlot(key, record));
           this.#mountedSlots.add(key);
+          this.#bindRegions(key);
         } else if (record !== this.#slotArgs.get(key)) {
           // Args changed (including late args arriving after a direct mount):
           // re-call the render function with new props, replacing the slot's
           // range interior. Server-content regions are reused (see #resolveArgs),
           // so re-calling does not recreate or dispose them.
           this.#replaceRange(key, start, this.#invokeSlot(key, record));
+          this.#bindRegions(key);
         }
       } else if (this.#mountedSlots.has(key)) {
         // The slot's range disappeared from the server template: unmount it,
@@ -417,10 +450,10 @@ class FrameImpl implements Frame {
   /**
    * Resolve a slot's raw args into client-facing props:
    *  - data ref `{$ref}`      -> the response-scoped serialized value.
-   *  - frame ref `{$frame}`   -> a nested reconciled region, **cached per slot**
-   *    so a re-call reuses the same region (its streamed server content survives)
-   *    rather than recreating it. Server chunks addressed to that id reconcile
-   *    into the region in place, independent of the client render function.
+   *  - frame ref `{$frame}`   -> a nested reconciled region delivered as a
+   *    marker range (no wrapper element), **cached per slot** so a re-call reuses
+   *    the same range and its bound frame. The client places the returned
+   *    fragment; the region's frame renders/reconciles between the markers.
    *  - anything else          -> passed through as a literal.
    */
   #resolveArgs(slotKey: string, args: Record<string, unknown>): Record<string, unknown> {
@@ -436,19 +469,77 @@ class FrameImpl implements Frame {
       if (isDataRef(value)) {
         props[key] = host ? host.resolve(value) : undefined;
       } else if (isFrameRef(value)) {
+        const fragment = document.createDocumentFragment();
         let entry = regions.get(value.$frame);
         if (!entry) {
-          const region = document.createElement("div");
-          const frame = host ? createFrame(region, { id: value.$frame, host }) : undefined;
-          entry = { region, frame };
+          const start = document.createComment(`frame:${value.$frame}:start`);
+          const end = document.createComment(`frame:${value.$frame}:end`);
+          entry = { childId: value.$frame, start, end, frame: undefined };
           regions.set(value.$frame, entry);
+          fragment.append(start, end);
+        } else {
+          // Re-call: move the existing range (markers + content) into a fragment
+          // so the client re-places it; the bound frame's parent follows live.
+          let n: ChildNode | null = entry.start;
+          while (n) {
+            const next: ChildNode | null = n.nextSibling;
+            fragment.append(n);
+            if (n === entry.end) break;
+            n = next;
+          }
         }
-        props[key] = entry.region;
+        props[key] = fragment;
       } else {
         props[key] = value;
       }
     }
     return props;
+  }
+
+  /** Bind nested frames for a slot's regions once their markers are in the DOM. */
+  #bindRegions(slotKey: string): void {
+    const regions = this.#slotRegions.get(slotKey);
+    if (!regions) return;
+    for (const entry of regions.values()) {
+      if (!entry.frame && entry.start.isConnected) {
+        // Host buffering means any chunks already addressed to childId flush now.
+        entry.frame = new FrameImpl(null, entry.start, entry.end, {
+          id: entry.childId,
+          host: this.#options.host
+        });
+      }
+    }
+  }
+
+  /** Collect this frame's own top-level slot ranges (bounded to its content). */
+  #collectSlots(found: Map<string, Comment>): void {
+    let n = this.#firstContent();
+    const end = this.#end;
+    while (n && n !== end) {
+      const id = projectionStartId(n);
+      if (id !== null) {
+        if (!found.has(id)) found.set(id, n as Comment);
+        n = afterRange(n, id);
+        continue;
+      }
+      if (n.nodeType === ELEMENT_NODE) collectSlots(n, found);
+      n = n.nextSibling;
+    }
+  }
+
+  /** Depth-first search for a comment, bounded to this frame's content. */
+  #findInRange(data: string): Comment | null {
+    let n = this.#firstContent();
+    const end = this.#end;
+    while (n && n !== end) {
+      if (n.nodeType === COMMENT_NODE && (n as Comment).data === data) return n as Comment;
+      if (n.nodeType === ELEMENT_NODE) {
+        const found = findComment(n, data);
+        if (found) return found;
+      }
+      n = n.nextSibling;
+    }
+    return null;
   }
 
   dispose(): void {
@@ -466,12 +557,24 @@ class FrameImpl implements Frame {
 
   #applyRoot(html: string): void {
     const fragment = parseFragment(html);
+    const parent = this.#parent();
     if (!this.#hasContent) {
-      this.#boundary.replaceChildren();
-      this.#boundary.appendChild(fragment);
+      this.#clearContent();
+      parent.insertBefore(fragment, this.#end);
       this.#hasContent = true;
     } else {
-      reconcileChildren(this.#boundary, fragment);
+      reconcileChildren(parent, fragment, this.#start, this.#end);
+    }
+  }
+
+  /** Remove the frame's current content (bounded to its range). */
+  #clearContent(): void {
+    const parent = this.#parent();
+    let n = this.#firstContent();
+    while (n && n !== this.#end) {
+      const next = n.nextSibling;
+      parent.removeChild(n);
+      n = next;
     }
   }
 
@@ -488,14 +591,14 @@ class FrameImpl implements Frame {
     }
     // Reveal gate must be present and truthy.
     if (!this.#store[`seg:${name}:reveal`]) return false;
-    // Structural prerequisite: the placeholder must exist in the boundary.
-    if (!findComment(this.#boundary, SEGMENT_MARKER(name))) return false;
+    // Structural prerequisite: the placeholder must exist in this frame's range.
+    if (!this.#findInRange(SEGMENT_MARKER(name))) return false;
     return true;
   }
 
   #revealSegment(name: string): void {
     const content = this.#store[`seg:${name}`] as FrameRecord;
-    const placeholder = findComment(this.#boundary, SEGMENT_MARKER(name));
+    const placeholder = this.#findInRange(SEGMENT_MARKER(name));
     if (!placeholder) return;
     placeholder.replaceWith(this.#materialize(content));
     this.#revealed.add(name);
@@ -535,7 +638,7 @@ function materializeBlock(
 }
 
 export function createFrame(boundary: Element, options?: FrameOptions): Frame {
-  return new FrameImpl(boundary, options);
+  return new FrameImpl(boundary, null, null, options);
 }
 
 /** Returns the segment name for a `seg:<name>` content key, else `null`. */
@@ -669,11 +772,11 @@ function skipRange(start: ChildNode, id: string): ChildNode | null {
   return afterRange(start, id);
 }
 
-/** Find a `proj:<id>:start` comment among siblings starting at `from`. */
-function findRangeStart(from: ChildNode | null, id: string): ChildNode | null {
+/** Find a `proj:<id>:start` comment among siblings in `[from, bound)`. */
+function findRangeStart(from: ChildNode | null, id: string, bound: ChildNode | null): ChildNode | null {
   const target = `proj:${id}:start`;
   let n: ChildNode | null = from;
-  while (n) {
+  while (n && n !== bound) {
     if (n.nodeType === COMMENT_NODE && (n as Comment).data === target) return n;
     n = n.nextSibling;
   }
@@ -718,60 +821,72 @@ function adoptRange(parent: Node, start: ChildNode, id: string, ref: ChildNode |
  * Reconcile the children of `parent` toward the children of `source`, reusing
  * existing DOM in place. `source` is a freshly parsed, disposable node whose
  * children are moved into `parent` only when they are genuinely new.
+ *
+ * When `boundStart`/`boundEnd` are given, only the nodes in `(boundStart,
+ * boundEnd)` are reconciled and new nodes are inserted before `boundEnd` — this
+ * is how a range-boundary frame reconciles between its markers without touching
+ * the client content around them.
  */
-function reconcileChildren(parent: Node, source: Node): void {
-  let oldChild = parent.firstChild;
+function reconcileChildren(
+  parent: Node,
+  source: Node,
+  boundStart: ChildNode | null = null,
+  boundEnd: ChildNode | null = null
+): void {
+  let oldChild = boundStart ? boundStart.nextSibling : parent.firstChild;
   let newChild = source.firstChild;
 
   while (newChild) {
     const nextNew: ChildNode | null = newChild.nextSibling;
     const pid = projectionStartId(newChild);
+    // Treat reaching the upper bound as "no more old nodes".
+    const old = oldChild === boundEnd ? null : oldChild;
 
     if (pid !== null) {
-      if (oldChild && projectionStartId(oldChild) === pid) {
+      if (old && projectionStartId(old) === pid) {
         // Same projection already here: preserve its live interior untouched
         // (this is what keeps focus/selection/media alive) and skip both ranges.
-        oldChild = afterRange(oldChild, pid);
+        oldChild = afterRange(old, pid);
         newChild = skipRange(newChild, pid);
       } else {
-        const existing = findRangeStart(oldChild, pid);
+        const existing = findRangeStart(old, pid, boundEnd);
         if (existing) {
           // Reorder: relocate the existing client-owned range into position.
-          moveRangeBefore(parent, existing, pid, oldChild);
+          moveRangeBefore(parent, existing, pid, old ?? boundEnd);
           newChild = skipRange(newChild, pid);
         } else {
           // New projection: adopt the server-sent placeholder range as-is.
-          newChild = adoptRange(parent, newChild, pid, oldChild);
+          newChild = adoptRange(parent, newChild, pid, old ?? boundEnd);
         }
       }
       continue;
     }
 
-    if (!oldChild) {
-      parent.appendChild(newChild);
+    if (!old) {
+      parent.insertBefore(newChild, boundEnd);
       newChild = nextNew;
       continue;
     }
-    if (isProjectionMarker(oldChild)) {
+    if (isProjectionMarker(old)) {
       // Old projection anchor: flow new server content in front of it without
       // disturbing the client-owned range.
-      parent.insertBefore(newChild, oldChild);
+      parent.insertBefore(newChild, old);
       newChild = nextNew;
       continue;
     }
-    if (compatible(oldChild, newChild)) {
-      morphNode(oldChild, newChild);
-      oldChild = oldChild.nextSibling;
+    if (compatible(old, newChild)) {
+      morphNode(old, newChild);
+      oldChild = old.nextSibling;
       newChild = nextNew;
       continue;
     }
     // Incompatible: place the new node and leave the old one for later matching
     // or removal.
-    parent.insertBefore(newChild, oldChild);
+    parent.insertBefore(newChild, old);
     newChild = nextNew;
   }
 
-  while (oldChild) {
+  while (oldChild && oldChild !== boundEnd) {
     const next: ChildNode | null = oldChild.nextSibling;
     parent.removeChild(oldChild);
     oldChild = next;

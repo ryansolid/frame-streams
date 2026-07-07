@@ -560,18 +560,19 @@ describe("render-function slots", () => {
     host.apply({ type: "html", id: "child", version: 1, html: "<p>first</p>" });
 
     const wrapper = boundary.querySelector("section > div")!;
-    const region = wrapper.querySelector("div")!;
-    const firstP = region.querySelector("p")!;
+    const firstP = wrapper.querySelector("p")!;
     expect(wrapper.textContent).toContain("Client ida");
     expect(firstP.textContent).toBe("first");
+    // No wrapper element around the server content: it sits directly in the
+    // client output, between the region markers.
+    expect(firstP.parentElement).toBe(wrapper);
 
     host.apply({ type: "html", id: "child", version: 2, html: "<p>second</p>" });
 
-    // The client render output is not re-run: same wrapper, same region node,
-    // and the server content morphed in place (same <p> element, new text).
+    // The client render output is not re-run: same wrapper, and the server
+    // content morphed in place (same <p> element, new text).
     expect(boundary.querySelector("section > div")).toBe(wrapper);
-    expect(wrapper.querySelector("div")).toBe(region);
-    expect(region.querySelector("p")).toBe(firstP);
+    expect(wrapper.querySelector("p")).toBe(firstP);
     expect(firstP.textContent).toBe("second");
     expect(wrapper.textContent).toContain("Client ida");
   });
@@ -605,12 +606,12 @@ describe("render-function slots", () => {
     });
     host.apply({ type: "html", id: "child", version: 1, html: "<p>content</p>" });
 
-    const region = boundary.querySelector("section > div > div")!;
-    const p = region.querySelector("p")!;
+    const p = boundary.querySelector("section p")!;
     expect(boundary.textContent).toContain("Hello ida");
+    expect(p.textContent).toBe("content");
 
     // Args change (new data) -> re-call. Client output reflects new data; the
-    // server-content region is reused, not recreated.
+    // server-content region (its <p>) is reused across the re-call, not recreated.
     host.apply({
       type: "slot",
       id: "outer",
@@ -619,13 +620,12 @@ describe("render-function slots", () => {
       args: { name: host.serialize("ada"), children: { $frame: "child" } }
     });
     expect(boundary.textContent).toContain("Hello ada");
-    expect(boundary.querySelector("section > div > div")).toBe(region);
-    expect(region.querySelector("p")).toBe(p);
+    expect(boundary.querySelector("section p")).toBe(p);
     expect(p.textContent).toBe("content");
 
     // The region's frame is still live after the re-call: later chunks reconcile.
     host.apply({ type: "html", id: "child", version: 2, html: "<p>updated</p>" });
-    expect(region.querySelector("p")).toBe(p);
+    expect(boundary.querySelector("section p")).toBe(p);
     expect(p.textContent).toBe("updated");
   });
 
