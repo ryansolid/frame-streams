@@ -18,7 +18,7 @@
  * by construction.
  */
 
-import { createSerializer, type SerializedRef } from "./serializer.js";
+import { createSerializer, type SerializedRef, type Serializer } from "./serializer.js";
 
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
@@ -187,6 +187,12 @@ export interface FrameOptions {
   /** Address to register under when `host` is provided. */
   id?: string;
   /**
+   * Adopt existing server-rendered DOM in the boundary instead of materializing:
+   * the first root apply morphs against what is already there (so SSR markup is
+   * reused, not rebuilt) and later updates reconcile in place.
+   */
+  adopt?: boolean;
+  /**
    * Internal: resolve a slot callback by prop from the owning frame's slots
    * (and its ancestors). Threaded into server-content regions so a client slot
    * revealed inside streamed region content is filled by the same callbacks the
@@ -213,10 +219,10 @@ export interface FrameHost {
   resolve(ref: SerializedRef): unknown;
 }
 
-export function createFrameHost(): FrameHost {
+export function createFrameHost(serializer: Serializer = createSerializer()): FrameHost {
   const frames = new Map<string, Frame>();
   const pending = new Map<string, FrameChunk[]>();
-  const data = createSerializer();
+  const data = serializer;
   const deliver = (frame: Frame, chunk: FrameChunk) =>
     frame.apply({ version: chunk.version, r: chunkToRecords(chunk) });
   return {
@@ -299,6 +305,9 @@ class FrameImpl implements Frame {
     this.#end = end;
     this.#options = options;
     this.#slots = options.slots;
+    // Adopt: the boundary already holds server-rendered content, so the first
+    // root apply morphs against it rather than materializing from scratch.
+    if (options.adopt) this.#hasContent = true;
     // Register last, after all fields are initialized: registration may flush
     // buffered chunks straight into `apply`.
     if (options.host && options.id !== undefined) {
@@ -513,8 +522,9 @@ class FrameImpl implements Frame {
     const regions = this.#slotRegions.get(slotKey);
     if (!regions) return;
     for (const entry of regions.values()) {
-      if (!entry.frame && entry.start.isConnected) {
-        // Host buffering means any chunks already addressed to childId flush now.
+      if (!entry.frame && entry.start.parentNode) {
+        // parentNode (not isConnected) so regions also bind during detached
+        // server-side rendering. Host buffering flushes any queued childId chunks.
         // The region inherits this frame's slot resolution, so client slots
         // revealed in its streamed content are filled by the threaded callbacks.
         entry.frame = new FrameImpl(null, entry.start, entry.end, {

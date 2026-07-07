@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createFrame, createFrameHost } from "./frame.js";
+import { createSerializer } from "./serializer.js";
 import { renderToFrameStream, type FrameBuilder } from "./producer.js";
 
 let boundary: HTMLElement;
@@ -91,5 +92,53 @@ describe("server producer -> host -> client", () => {
     // One serialized value, referenced twice; both comments render it.
     expect(refA).toEqual(refB);
     expect([...boundary.querySelectorAll("li")].map(li => li.textContent)).toEqual(["same", "same"]);
+  });
+});
+
+describe("SSR envelope", () => {
+  it("renders the full stream to initial HTML server-side (SSR runs client callbacks)", () => {
+    const response = createSerializer();
+    const tree: Comment[] = [{ text: "A", replies: [{ text: "A1" }] }, { text: "B" }];
+    const chunks = renderToFrameStream(response.serialize, "root", f => renderComments(f, tree));
+
+    // Server-side render happens on a detached boundary, with the client
+    // callbacks available (SSR runs both server and client), producing complete
+    // markup — including the client-rendered structure.
+    const serverDiv = document.createElement("div");
+    const serverHost = createFrameHost(response);
+    createFrame(serverDiv, { id: "root", host: serverHost, slots: commentSlot });
+    for (const chunk of chunks) serverHost.apply(chunk);
+
+    expect(serverDiv.querySelectorAll("li").length).toBe(3);
+    ["A", "A1", "B"].forEach(t => expect(serverDiv.textContent).toContain(t));
+    expect(serverDiv.innerHTML).toContain("<li>");
+  });
+
+  it("adopts server-rendered DOM on the client and updates it in place", () => {
+    const response = createSerializer();
+    const chunks = renderToFrameStream(response.serialize, "root", f => {
+      f.html("<article><h1>Title</h1><p>body</p></article>");
+    });
+
+    // SSR: render the stream to an HTML string.
+    const serverDiv = document.createElement("div");
+    const serverHost = createFrameHost(response);
+    createFrame(serverDiv, { id: "root", host: serverHost });
+    for (const chunk of chunks) serverHost.apply(chunk);
+    const ssrHtml = serverDiv.innerHTML;
+    expect(ssrHtml).toBe("<article><h1>Title</h1><p>body</p></article>");
+
+    // Client: the SSR markup arrives in the live boundary and the frame adopts it.
+    boundary.innerHTML = ssrHtml;
+    const h1 = boundary.querySelector("h1")!;
+    const clientHost = createFrameHost(response);
+    createFrame(boundary, { id: "root", host: clientHost, adopt: true });
+
+    // A later update reconciles against the adopted DOM — the SSR node is reused,
+    // not rebuilt.
+    clientHost.apply({ type: "html", id: "root", version: 2, html: "<article><h1>Title</h1><p>UPDATED</p></article>" });
+
+    expect(boundary.querySelector("h1")).toBe(h1);
+    expect(boundary.querySelector("p")!.textContent).toBe("UPDATED");
   });
 });
