@@ -776,6 +776,72 @@ describe("client slots revealed inside server-content regions", () => {
   });
 });
 
+describe("recursive comments (HN-shaped)", () => {
+  const projRange = (id: string) => `<!--proj:${id}:start--><!--proj:${id}:end-->`;
+
+  it("iterates, recurses, and preserves client-only collapse across a server update", () => {
+    const host = createFrameHost();
+
+    // One recursive client callback: a comment renders a collapse toggle, its
+    // body, and a client-owned <ul> holding its (server) child comments. The
+    // collapsed flag lives only on the client — never in any chunk.
+    createFrame(boundary, {
+      id: "root",
+      host,
+      slots: {
+        comment: props => {
+          const li = document.createElement("li");
+          const toggle = document.createElement("button");
+          toggle.textContent = "toggle";
+          const body = document.createElement("span");
+          body.textContent = props.text as string;
+          const kids = document.createElement("ul");
+          kids.className = "kids";
+          if (props.children) kids.append(props.children as Node);
+          toggle.addEventListener("click", () => {
+            kids.hidden = !kids.hidden;
+          });
+          li.append(toggle, body, kids);
+          return li;
+        }
+      }
+    });
+
+    // Tree: A > [ A1 > [A1a], A2 ]. Root reveals A; each level's children are a
+    // server-content region streamed separately.
+    host.apply({ type: "slot", id: "root", version: 1, key: "comment#0", args: { text: host.serialize("A"), children: { $frame: "cA" } } });
+    host.apply({ type: "html", id: "root", version: 1, html: `<ul>${projRange("comment#0")}</ul>` });
+
+    host.apply({ type: "slot", id: "cA", version: 1, key: "comment#0", args: { text: host.serialize("A1"), children: { $frame: "cA1" } } });
+    host.apply({ type: "slot", id: "cA", version: 1, key: "comment#1", args: { text: host.serialize("A2") } });
+    host.apply({ type: "html", id: "cA", version: 1, html: `${projRange("comment#0")}${projRange("comment#1")}` });
+
+    host.apply({ type: "slot", id: "cA1", version: 1, key: "comment#0", args: { text: host.serialize("A1a") } });
+    host.apply({ type: "html", id: "cA1", version: 1, html: projRange("comment#0") });
+
+    // Iteration (A1, A2) + recursion (A > A1 > A1a) all filled by one callback.
+    expect(boundary.querySelectorAll("li").length).toBe(4);
+    ["A", "A1", "A2", "A1a"].forEach(t => expect(boundary.textContent).toContain(t));
+
+    // Collapse A — a purely client action (CSS hide, no chunk, no server call).
+    const aKids = boundary.querySelector("li > ul.kids") as HTMLElement;
+    const aToggle = boundary.querySelector("li > button") as HTMLButtonElement;
+    expect(aKids.hidden).toBe(false);
+    aToggle.click();
+    expect(aKids.hidden).toBe(true);
+
+    // Server streams a new grandchild (A1b) deep inside the collapsed subtree.
+    // It reconciles in place; no client callback is re-run.
+    host.apply({ type: "slot", id: "cA1", version: 1, key: "comment#1", args: { text: host.serialize("A1b") } });
+    host.apply({ type: "html", id: "cA1", version: 1, html: `${projRange("comment#0")}${projRange("comment#1")}` });
+
+    // The new content applied, and A's client-only collapse survived the update.
+    expect(boundary.querySelectorAll("li").length).toBe(5);
+    expect(boundary.textContent).toContain("A1b");
+    expect(aKids.hidden).toBe(true);
+  });
+});
+
 describe("template / block payload mode", () => {
   it("materializes many block instances from one shared template (markup sent once)", () => {
     const host = createFrameHost();
