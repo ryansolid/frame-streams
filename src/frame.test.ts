@@ -738,6 +738,34 @@ describe("iterated callback slots", () => {
     expect(after.map(li => li.textContent)).toEqual(["first", "SECOND", "third"]);
   });
 
+  it("reorders instances by occurrence id, so client state follows the id", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host, slots: commentSlot });
+    ["first", "second", "third"].forEach((text, i) => {
+      host.apply({ type: "slot", id: "f", version: 1, key: `comment#${i}`, args: { text: host.serialize(text) } });
+    });
+    host.apply({ type: "html", id: "f", version: 1, html: listHtml(3) });
+
+    const [li0, li1, li2] = boundary.querySelectorAll("li");
+    // Client-only state stamped on each node (exists in no chunk).
+    (li0 as HTMLElement).dataset.seen = "0";
+    (li1 as HTMLElement).dataset.seen = "1";
+    (li2 as HTMLElement).dataset.seen = "2";
+
+    // Server reorders the occurrences (same ids, new positions), args unchanged.
+    const order = (...ids: number[]) =>
+      "<ul>" + ids.map(i => `<!--proj:comment#${i}:start--><!--proj:comment#${i}:end-->`).join("") + "</ul>";
+    host.apply({ type: "html", id: "f", version: 1, html: order(2, 0, 1) });
+
+    // Each instance moved to its new position carrying its identity + state; no
+    // re-call happened (args unchanged). (A real browser would drop focus on the
+    // moved ranges without moveBefore — identity/state still survive.)
+    const after = [...boundary.querySelectorAll("li")] as HTMLElement[];
+    expect(after).toEqual([li2, li0, li1]);
+    expect(after.map(li => li.textContent)).toEqual(["third", "first", "second"]);
+    expect(after.map(li => li.dataset.seen)).toEqual(["2", "0", "1"]);
+  });
+
   it("unmounts an occurrence when its range disappears", () => {
     const host = createFrameHost();
     createFrame(boundary, { id: "f", host, slots: commentSlot });
