@@ -494,6 +494,76 @@ describe("wire chunk format", () => {
   });
 });
 
+describe("template / block payload mode", () => {
+  it("materializes many block instances from one shared template (markup sent once)", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host });
+
+    host.apply({
+      type: "html",
+      id: "f",
+      version: 1,
+      html: "<ul><!--frame-fragment:c0--><!--frame-fragment:c1--><!--frame-fragment:c2--></ul>"
+    });
+    host.apply({
+      type: "template",
+      id: "f",
+      version: 1,
+      key: "comment",
+      html: "<li><b><!--field:author--></b>: <!--field:text--></li>",
+      fields: ["author", "text"]
+    });
+    host.apply({ type: "block", id: "f", version: 1, key: "c0", template: "comment", values: ["Ada", "first"] });
+    host.apply({ type: "block", id: "f", version: 1, key: "c1", template: "comment", values: ["Grace", "second"] });
+    host.apply({ type: "block", id: "f", version: 1, key: "c2", template: "comment", values: ["Linus", "third"] });
+    host.apply({ type: "reveal", id: "f", version: 1, keys: ["c0", "c1", "c2"] });
+
+    expect(boundary.innerHTML).toBe(
+      "<ul><li><b>Ada</b>: first</li><li><b>Grace</b>: second</li><li><b>Linus</b>: third</li></ul>"
+    );
+
+    // The markup lives once, as a single template record; each instance carries
+    // only its values — that is the deduplication.
+    const frame = host.get("f")!;
+    expect((frame.store["tpl:comment"] as { kind: string }).kind).toBe("template");
+    expect(frame.store["seg:c0"]).toEqual({
+      kind: "block",
+      template: "tpl:comment",
+      values: ["Ada", "first"]
+    });
+    expect(frame.store["seg:c2"]).toEqual({
+      kind: "block",
+      template: "tpl:comment",
+      values: ["Linus", "third"]
+    });
+  });
+
+  it("buffers a block that arrives before its template, then reveals it", () => {
+    const host = createFrameHost();
+    createFrame(boundary, { id: "f", host });
+
+    host.apply({ type: "html", id: "f", version: 1, html: "<ul><!--frame-fragment:c0--></ul>" });
+    host.apply({ type: "block", id: "f", version: 1, key: "c0", template: "comment", values: ["Ada"] });
+    host.apply({ type: "reveal", id: "f", version: 1, keys: ["c0"] });
+
+    // Template dependency not yet present -> block is buffered, not revealed.
+    expect(host.get("f")!.isRevealed("c0")).toBe(false);
+    expect(boundary.innerHTML).toContain("<!--frame-fragment:c0-->");
+
+    host.apply({
+      type: "template",
+      id: "f",
+      version: 1,
+      key: "comment",
+      html: "<li><!--field:author--></li>",
+      fields: ["author"]
+    });
+
+    expect(host.get("f")!.isRevealed("c0")).toBe(true);
+    expect(boundary.innerHTML).toBe("<ul><li>Ada</li></ul>");
+  });
+});
+
 describe("chunk addressing", () => {
   it("routes addressed chunks to the right frame by id", () => {
     const host = createFrameHost();

@@ -72,6 +72,8 @@ export type FrameChunk =
       kind: "jsx" | "render";
       args?: string;
     }
+  | { type: "template"; id: string; version: number; key: string; html: string; fields: string[] }
+  | { type: "block"; id: string; version: number; key: string; template: string; values: unknown[] }
   | { type: "complete"; id: string; version: number }
   | { type: "error"; id: string; version: number; error: unknown };
 
@@ -101,6 +103,16 @@ export function chunkToRecords(chunk: FrameChunk): Record<string, unknown> {
     case "slot":
       return {
         [`slot:${chunk.index}`]: { kind: "slot", prop: chunk.prop, render: chunk.kind, args: chunk.args }
+      };
+    case "template":
+      // Static markup sent once, stored under `tpl:<key>`; block instances
+      // reference it so repeated structures never re-send their markup.
+      return { [`tpl:${chunk.key}`]: { kind: "template", html: chunk.html, fields: chunk.fields } };
+    case "block":
+      // A keyed instance carrying only its dynamic values, revealed like any
+      // other segment (`seg:<key>`), materialized from its template.
+      return {
+        [`seg:${chunk.key}`]: { kind: "block", template: `tpl:${chunk.template}`, values: chunk.values }
       };
     case "complete":
       return { ":complete": true };
@@ -362,7 +374,15 @@ class FrameImpl implements Frame {
 
   #segmentReady(name: string): boolean {
     const content = this.#store[`seg:${name}`] as FrameRecord | undefined;
-    if (!content || content.kind !== "html") return false;
+    if (!content) return false;
+    if (content.kind === "block") {
+      // A block also depends on its template being present — so a block that
+      // arrives before its template is buffered until the template lands.
+      const template = this.#store[content.template] as FrameRecord | undefined;
+      if (!template || template.kind !== "template") return false;
+    } else if (content.kind !== "html") {
+      return false;
+    }
     // Reveal gate must be present and truthy.
     if (!this.#store[`seg:${name}:reveal`]) return false;
     // Structural prerequisite: the placeholder must exist in the boundary.
@@ -371,12 +391,44 @@ class FrameImpl implements Frame {
   }
 
   #revealSegment(name: string): void {
-    const content = this.#store[`seg:${name}`] as Extract<FrameRecord, { kind: "html" }>;
+    const content = this.#store[`seg:${name}`] as FrameRecord;
     const placeholder = findComment(this.#boundary, SEGMENT_MARKER(name));
     if (!placeholder) return;
-    placeholder.replaceWith(parseFragment(content.value));
+    placeholder.replaceWith(this.#materialize(content));
     this.#revealed.add(name);
   }
+
+  /** Materialize a content record into nodes: HTML directly, or a block by
+   *  cloning its template and filling fields with the block's values. */
+  #materialize(record: FrameRecord): DocumentFragment {
+    if (record.kind === "html") return parseFragment(record.value);
+    if (record.kind === "block") {
+      const template = this.#store[record.template] as FrameRecord | undefined;
+      // Readiness guarantees the template is present; guard defensively anyway.
+      if (!template || template.kind !== "template") return parseFragment("");
+      return materializeBlock(template, record.values);
+    }
+    return parseFragment("");
+  }
+}
+
+/** Clone a template's markup and fill each `<!--field:<name>-->` marker with the
+ *  matching value, positionally aligned to the template's `fields`. */
+function materializeBlock(
+  template: Extract<FrameRecord, { kind: "template" }>,
+  values: unknown[]
+): DocumentFragment {
+  const fragment = parseFragment(template.html);
+  for (let i = 0; i < template.fields.length; i++) {
+    const marker = `field:${template.fields[i]}`;
+    const value = values[i] == null ? "" : String(values[i]);
+    let hole = findComment(fragment, marker);
+    while (hole) {
+      hole.replaceWith(document.createTextNode(value));
+      hole = findComment(fragment, marker);
+    }
+  }
+  return fragment;
 }
 
 export function createFrame(boundary: Element, options?: FrameOptions): Frame {
