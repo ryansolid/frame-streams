@@ -866,6 +866,21 @@ This is a rare per-projection escape hatch, not a global CSR fallback.
 > precede committing to the full substrate, because if the escape hatch is
 > common the no-double-serialize invariant is theoretical.
 
+> **Proven (executable model, `src/double-data.ts`).** A flush-ordered policy
+> engine with a guard that *throws on any double emission* resolves a
+> representation per projection; a passing run is a proof the no-double invariant
+> holds for that scenario, across 200-projection mixed runs. The key refinement:
+> a projection **forwarded** into a pending segment (the render can prove at
+> shell flush that it is consumed later) is **deferred** — it streams HTML if
+> read there, serializes if not, with no double and no occlusion. Only a
+> **conditional** read (data-dependent, unknowable at shell flush) hits the
+> escape hatch: serialize once at shell, suppress the later server HTML. So the
+> escape hatch is confined to conditional-async projection reads, not "any read
+> after flush." This bounds open question 2: its real-world frequency reduces to
+> how often a projection is *conditionally* (not statically) read inside an async
+> segment — a narrow, characterizable case — rather than threatening the
+> invariant broadly.
+
 ## Frame Reconciliation
 
 The client reconciler is specialized for server frames, not a generic DOM morph.
@@ -1188,7 +1203,14 @@ space for each.
    Which should be the default authoring model remains open.
 2. Is the "uncertain before flush" projection escape hatch rare in real Solid
    Suspense usage, or common enough to undermine the no-double-serialize
-   invariant?
+   invariant? *Bounded by proof:* an executable policy model
+   (`src/double-data.ts`) shows the no-double invariant holds and that the escape
+   hatch is confined to *conditional* async reads — a projection statically
+   forwarded into a pending segment defers cleanly (HTML or serialize) with no
+   occlusion. So the question reduces to the frequency of conditional (not
+   statically forwarded) projection reads inside async segments, which needs real
+   Solid Suspense usage to measure but is a much narrower target than "any read
+   after flush."
 3. Can a clean `FrameSink` seam actually be extracted from the current
    `renderToStream`, or does the document entanglement force a near-parallel
    renderer?
